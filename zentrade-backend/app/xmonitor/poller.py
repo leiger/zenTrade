@@ -79,6 +79,22 @@ def global_last_post_at(per_tracking: dict[str, datetime | None], fallback: date
     return fallback
 
 
+COUNT_LAG_MIN_GAP = 20  # 市场下限比我们的计数高出这么多条以上才算矛盾
+
+
+def count_contradicted_by_market(post_count: int, brackets: list[dict], expected_remaining: float) -> bool:
+    """市场已经把计数附近的区间全部定价为零时，说明 xtracker 的计数落后于真实发推数。
+
+    xtracker 会在不报错的情况下停更数小时（2026-12-06 19:30 → 12-07 07:20 UTC，
+    一次补回 55 条），期间沉默时长和 gap 都是假的。判据：YES ≥1¢ 的最低区间下限，
+    比当前计数高出 max(20, 2 × 按节奏预计的剩余条数) 以上。
+    """
+    priced = [b["lower_bound"] for b in brackets if b.get("yes_price", 0) >= 1]
+    if not priced:
+        return False
+    return min(priced) - post_count > max(COUNT_LAG_MIN_GAP, 2 * expected_remaining)
+
+
 def pace_per_day(post_count: int, start_dt: datetime | None, now: datetime) -> float:
     """本周期到现在的日均条数（至少按 1 小时算），与回测脚本、quant poller 同一口径。
 
@@ -427,6 +443,19 @@ class XMonitorPoller:
                 fallback = await get_latest_historical_post_at(db)
             account_last_post_at = global_last_post_at(self.tracking_last_post_at, fallback)
 
+            # 任一周期的计数被市场否定，说明 xtracker 整体落后，本轮全部不评估
+            for tracking in self.active_trackings:
+                tid = tracking.get("id", "")
+                start_dt = _parse_iso(tracking.get("startDate"))
+                end_dt = _parse_iso(tracking.get("endDate"))
+                if start_dt is None or start_dt > now or end_dt is None or end_dt <= now:
+                    continue
+                count = self.tracking_post_count.get(tid, 0)
+                expected = pace_per_day(count, start_dt, now) * (end_dt - now).total_seconds() / 86400
+                if count_contradicted_by_market(count, brackets_for_strategies(self.market_data.get(tid), now), expected):
+                    logger.warning("xtracker count %d for tracking %s is behind the market, skipping strategies", count, tid)
+                    return
+
             for tracking in self.active_trackings:
                 tid = tracking.get("id", "")
                 end_date_str = tracking.get("endDate", "")
@@ -460,6 +489,7 @@ class XMonitorPoller:
                     market_url=market_url,
                     pace=pace_per_day(post_count, start_dt, now),
                     now=now,
+                    period_seconds=(end_dt - start_dt).total_seconds() if end_date_str and start_dt else None,
                 )
 
                 for c in candidates:
@@ -558,7 +588,12 @@ class XMonitorPoller:
                 # 接口返回条数与 stats.total 不一致时给出两个数，一致为 None
                 "count_mismatch": self.tracking_count_mismatch.get(tid),
                 "pace": stats.get("pace", 0),
-                "daily_average": stats.get("dailyAverage", 0),
+                # xtracker 不返回日均，自己按已过去的时间算
+                "daily_average": round(pace_per_day(
+                    self.tracking_post_count.get(tid, stats.get("total", 0)),
+                    _parse_iso(t.get("startDate")),
+                    datetime.now(timezone.utc),
+                ), 1),
             })
 
         return {

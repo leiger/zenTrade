@@ -227,3 +227,34 @@ def test_settlement_no_needs_pace():
     assert _eval(eng, s, post_count=0, remaining_seconds=72 * 3600, brackets=brackets, pace=0.0) == []
     out = _eval(eng, s, post_count=0, remaining_seconds=24 * 3600, brackets=brackets, pace=10.0)
     assert [a.bracket for a in out] == ["40-64", "65-89"]
+
+
+# ── early_favorite_no ────────────────────────────────────
+
+WEEK = 7 * 86400
+
+
+def test_early_favorite_no_fires_once_on_high_mid_bracket():
+    engine = StrategyEngine()
+    strategies = [_strat("early_favorite_no", min_remaining_hours=72, min_mid_price=20, max_period_days=8)]
+    brackets = [
+        _b("200-219", 200, 219, yes_bid=24, yes_ask=26),   # 中值 25 → 触发
+        _b("220-239", 220, 239, yes_bid=18, yes_ask=20),   # 中值 19 → 不触发
+        _b("240-259", 240, 259, yes_ask=30),               # 没有 bid → 不触发
+        _b("80-99", 80, 99, yes_bid=40, yes_ask=42),       # 已越线 → 不触发
+    ]
+    out = _eval(engine, strategies, brackets=brackets, remaining_seconds=96 * 3600, period_seconds=WEEK)
+    assert [c.bracket for c in out] == ["200-219"]
+    assert out[0].side == "no" and out[0].entry_price == 76
+    # 同一区间不重复记
+    assert _eval(engine, strategies, brackets=brackets, remaining_seconds=95 * 3600, period_seconds=WEEK) == []
+
+
+def test_early_favorite_no_respects_time_and_period_length():
+    strategies = [_strat("early_favorite_no")]
+    brackets = [_b("200-219", 200, 219, yes_bid=24, yes_ask=26)]
+    # 距结算不足 72h
+    assert _eval(StrategyEngine(), strategies, brackets=brackets, remaining_seconds=71 * 3600, period_seconds=WEEK) == []
+    # 月度市场、周期长度未知：都不在回测范围内
+    assert _eval(StrategyEngine(), strategies, brackets=brackets, remaining_seconds=96 * 3600, period_seconds=30 * 86400) == []
+    assert _eval(StrategyEngine(), strategies, brackets=brackets, remaining_seconds=96 * 3600) == []

@@ -158,7 +158,8 @@ def test_default_stages_on_fresh_db(tmp_db):
     finally:
         con.close()
     assert stages == {"default-silent-6h": "live", "default-tail-99": "shadow",
-                      "default-settle-12h": "shadow", "default-panic-2h": "shadow"}
+                      "default-settle-12h": "shadow", "default-panic-2h": "shadow",
+                      "default-early-no": "shadow"}
     assert _settle_state(tmp_db) == (1, "shadow")
 
 
@@ -280,3 +281,44 @@ def test_poller_settles_only_after_grace(tmp_db, monkeypatch):
     early, late, throttled, alerts = run(_go())
     assert (early, late, throttled) == (0, 1, 0) and calls == ["t1"]
     assert alerts[0]["outcome"] == "win" and alerts[0]["final_count"] == 225
+
+
+def test_strategy_type_check_dropped_without_losing_alerts(tmp_db):
+    """老库带 CHECK 白名单：重建表后新类型能插入，引用它的历史提醒一条不少。"""
+    con = sqlite3.connect(tmp_db)
+    con.executescript("""
+        CREATE TABLE xmonitor_strategy_instances (
+            id TEXT PRIMARY KEY,
+            strategy_type TEXT NOT NULL CHECK(strategy_type IN ('silent_period','tail_sweep','settlement_no','panic_fade')),
+            name TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1, params TEXT NOT NULL DEFAULT '{}',
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
+        CREATE TABLE xmonitor_alerts (
+            id TEXT PRIMARY KEY,
+            strategy_instance_id TEXT NOT NULL REFERENCES xmonitor_strategy_instances(id) ON DELETE CASCADE,
+            strategy_type TEXT NOT NULL, tracking_id TEXT NOT NULL, bracket TEXT,
+            trigger_data TEXT NOT NULL DEFAULT '{}', message TEXT NOT NULL, polymarket_url TEXT NOT NULL DEFAULT '',
+            feedback TEXT, feedback_note TEXT, created_at TEXT NOT NULL, feedback_at TEXT,
+            push_sent INTEGER NOT NULL DEFAULT 0
+        );
+        INSERT INTO xmonitor_strategy_instances VALUES ('custom-1','tail_sweep','mine',1,'{"min_yes_price":98}','t','t');
+        INSERT INTO xmonitor_alerts (id, strategy_instance_id, strategy_type, tracking_id, message, created_at)
+        VALUES ('a1','custom-1','tail_sweep','t1','m','t'), ('a2','custom-1','tail_sweep','t1','m','t');
+    """)
+    con.commit()
+    con.close()
+
+    run(init_xmonitor_db())
+    run(init_xmonitor_db())  # 幂等
+
+    con = sqlite3.connect(tmp_db)
+    try:
+        assert con.execute("SELECT COUNT(*) FROM xmonitor_alerts").fetchone()[0] == 2
+        types = dict(con.execute("SELECT id, strategy_type FROM xmonitor_strategy_instances"))
+        assert types["custom-1"] == "tail_sweep" and types["default-early-no"] == "early_favorite_no"
+        sql = con.execute("SELECT sql FROM sqlite_master WHERE name='xmonitor_strategy_instances'").fetchone()[0]
+        assert "CHECK" not in sql
+        con.execute("PRAGMA foreign_keys=ON")
+        assert con.execute("PRAGMA foreign_key_check").fetchall() == []
+    finally:
+        con.close()

@@ -1,4 +1,4 @@
-export type StrategyType = 'silent_period' | 'tail_sweep' | 'settlement_no' | 'panic_fade';
+export type StrategyType = 'silent_period' | 'tail_sweep' | 'settlement_no' | 'panic_fade' | 'early_favorite_no';
 
 /** live 推送提醒；shadow 只记战绩不推送；retired 不评估。规则见 docs/reference/strategy-registry.md */
 export type StrategyStage = 'live' | 'shadow' | 'retired';
@@ -141,6 +141,7 @@ export const STRATEGY_TYPE_LABELS: Record<StrategyType, string> = {
   tail_sweep: 'Tail Sweep',
   settlement_no: 'Settlement No',
   panic_fade: 'Panic Fade',
+  early_favorite_no: 'Early Favorite No',
 };
 
 export const STRATEGY_TYPE_ICONS: Record<StrategyType, string> = {
@@ -148,4 +149,5 @@ export const STRATEGY_TYPE_ICONS: Record<StrategyType, string> = {
   tail_sweep: 'check-circle',
   settlement_no: 'alert-triangle',
   panic_fade: 'zap',
+  early_favorite_no: 'trending-down',
 };

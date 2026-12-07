@@ -132,6 +132,7 @@ class StrategyEngine:
         market_url: str = "",
         pace: float = 0.0,
         now: datetime | None = None,
+        period_seconds: float | None = None,
     ) -> list[AlertCandidate]:
         """Run all enabled strategies and return alerts that should fire.
 
@@ -156,6 +157,9 @@ class StrategyEngine:
                 result = self._eval_settlement_no(sid, tracking_id, params, now, post_count, remaining_seconds, brackets, market_url, pace)
             elif stype == "panic_fade":
                 result = self._eval_panic_fade(sid, tracking_id, params, now, post_count, remaining_seconds, brackets, market_url)
+            elif stype == "early_favorite_no":
+                result = self._eval_early_favorite_no(
+                    sid, tracking_id, params, now, post_count, remaining_seconds, brackets, market_url, period_seconds)
             else:
                 continue
 
@@ -388,3 +392,65 @@ class StrategyEngine:
             # 战绩只记第一个匹配区间的 NO（买价按 100 − YES 价估）
             side="no", entry_price=round(100 - matched_brackets[0]["yes_price"], 2),
         )]
+
+    # ── Strategy 5: Early Favorite No ─────────────────────
+
+    def _eval_early_favorite_no(
+        self, sid: str, tracking_id: str, params: dict, now: datetime,
+        post_count: int, remaining_seconds: float, brackets: list[dict], market_url: str,
+        period_seconds: float | None,
+    ) -> list[AlertCandidate]:
+        """距结算还早时，中值价高的区间记一笔 NO。
+
+        条件来自 docs/journal/2026-12-07-crossing-and-calibration.md 的假设一，
+        留出样本上未复现；这里按原条件记影子战绩，默认参数不要改。
+        回测只覆盖周度市场，所以用 max_period_days 排除月度市场。
+        """
+        min_remaining_h = params.get("min_remaining_hours", 72)
+        min_mid = params.get("min_mid_price", 20)
+        max_period_days = params.get("max_period_days", 8)
+
+        if remaining_seconds / 3600 < min_remaining_h:
+            return []
+        if period_seconds is None or period_seconds > max_period_days * 86400:
+            return []
+
+        alerts = []
+        for b in brackets:
+            upper = b.get("upper_bound")
+            if upper is not None and post_count > upper:
+                continue
+            bid, ask = b.get("yes_bid"), b.get("yes_ask")
+            if bid is None or ask is None:
+                continue  # 没有双边报价就没有中值，也没有可成交的 NO 价
+            mid = (bid + ask) / 2
+            if mid < min_mid:
+                continue
+
+            key = ThrottleKey(sid, tracking_id, b["bracket_range"])
+            if not self._should_fire(key, None, now):
+                continue
+
+            self._record_fire(key, now)
+            no_ask = round(100 - bid, 2)
+            remaining_h = remaining_seconds / 3600
+            alerts.append(AlertCandidate(
+                strategy_instance_id=sid,
+                strategy_type="early_favorite_no",
+                tracking_id=tracking_id,
+                bracket=b["bracket_range"],
+                message=f"{remaining_h:.0f}h left, bracket {b['bracket_range']} mid {mid:.1f}% | No ask {no_ask:.1f}%",
+                trigger_data={
+                    "bracket": b["bracket_range"],
+                    "post_count": post_count,
+                    "remaining_hours": round(remaining_h, 1),
+                    "yes_bid": bid,
+                    "yes_ask": ask,
+                    "mid": round(mid, 2),
+                    "no_price": no_ask,
+                },
+                polymarket_url=b.get("polymarket_url", market_url),
+                side="no",
+                entry_price=no_ask,
+            ))
+        return alerts

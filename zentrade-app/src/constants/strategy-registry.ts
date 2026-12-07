@@ -22,12 +22,7 @@ export const STRATEGY_BACKLOG: BacklogItem[] = [
   {
     kind: 'research',
     title: '按钱包拆分盈亏',
-    detail: '这个市场里赚钱的是谁：抢速度的机器人、挂单方，还是提前买入的人。需要重新拉取带钱包地址的成交，还没做。',
-  },
-  {
-    kind: 'research',
-    title: '早期热门区间买 NO',
-    detail: '距结算 ≥72 小时、中值 ≥20¢ 买 NO。前 83 期 +12.8% ± 4.0%，留出 30 期 +0.3% ± 6.4%，未复现。',
+    detail: '这个市场里赚钱的是谁：抢速度的机器人、挂单方，还是提前买入的人。需要用 BitQuery 密钥重新拉取带钱包地址的成交，还没做。',
   },
   {
     kind: 'rejected',

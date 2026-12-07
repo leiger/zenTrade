@@ -99,6 +99,6 @@ Run from the repo root (frontend `zentrade-app/`, backend `zentrade-backend/`):
 - [后端加固：行情口径、数据可信度与文档 / skill 体系](docs/proposals/backend-hardening.md) — 改动 X Monitor / Musk Quant 的策略判断、价格快照、推文计数，或想知道 2026-12 这轮修复为什么这么改时
 
 
-另有 9 篇 [journal](docs/journal/)（带日期的讨论 / 回测 / 分析记录，写完即冻结）与 2 篇 [archive](docs/archive/)（已交付或已被取代，**不代表当前事实**）。完整索引见 [docs/README.md](docs/README.md)。
+另有 10 篇 [journal](docs/journal/)（带日期的讨论 / 回测 / 分析记录，写完即冻结）与 2 篇 [archive](docs/archive/)（已交付或已被取代，**不代表当前事实**）。完整索引见 [docs/README.md](docs/README.md)。
 
 <!-- docs-index:end -->

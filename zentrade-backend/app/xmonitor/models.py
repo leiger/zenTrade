@@ -6,7 +6,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, field_validator
 
 
-StrategyType = Literal["silent_period", "tail_sweep", "settlement_no", "panic_fade"]
+StrategyType = Literal["silent_period", "tail_sweep", "settlement_no", "panic_fade", "early_favorite_no"]
 # live 推送；shadow 只记战绩不推送；retired 不评估
 StrategyStage = Literal["live", "shadow", "retired"]
 

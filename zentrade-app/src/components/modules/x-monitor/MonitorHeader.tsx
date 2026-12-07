@@ -267,7 +267,7 @@ export function MonitorHeader({ status, selectedTrackingId, onTrackingChange, on
             </div>
             <div className="h-5 w-[1px] bg-border/60" />
             <div className="flex flex-col gap-0.5">
-              <span className="text-xs font-medium uppercase tracking-wider text-muted-foreground/80">Pace (Avg)</span>
+              <span className="text-xs font-medium uppercase tracking-wider text-muted-foreground/80">Projected</span>
               <div className="flex items-baseline gap-1.5">
                 <span className="text-lg font-bold tabular-nums text-foreground">{tracking ? tracking.pace : '—'}</span>
                 {tracking && <span className="text-xs text-muted-foreground">({tracking.dailyAverage.toFixed(1)}/d)</span>}

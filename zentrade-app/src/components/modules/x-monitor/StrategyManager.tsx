@@ -49,6 +49,11 @@ const PARAM_DEFS: Record<StrategyType, { key: string; label: string; default: nu
     { key: 'min_gap', label: 'Min gap (posts)', default: 50 },
     { key: 'min_yes_price', label: 'Min Yes price (%)', default: 5 },
   ],
+  early_favorite_no: [
+    { key: 'min_remaining_hours', label: 'Min remaining time (hours)', default: 72 },
+    { key: 'min_mid_price', label: 'Min mid price (%)', default: 20 },
+    { key: 'max_period_days', label: 'Max period length (days)', default: 8 },
+  ],
 };
 
 export function StrategyManager({ open, onOpenChange, editing, onSave }: StrategyManagerProps) {

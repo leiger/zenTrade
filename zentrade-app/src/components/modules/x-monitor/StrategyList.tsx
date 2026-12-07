@@ -1,6 +1,6 @@
 'use client';
 
-import { Plus, Pencil, Trash2, Moon, Crosshair, ShieldAlert, Flame } from 'lucide-react';
+import { Plus, Pencil, Trash2, Moon, Crosshair, ShieldAlert, Flame, TrendingDown } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
 import { Badge } from '@/components/ui/badge';
@@ -26,6 +26,7 @@ const STRATEGY_ICONS: Record<StrategyType, typeof Moon> = {
   tail_sweep: Crosshair,
   settlement_no: ShieldAlert,
   panic_fade: Flame,
+  early_favorite_no: TrendingDown,
 };
 
 const STRATEGY_COLORS: Record<StrategyType, string> = {
@@ -33,6 +34,7 @@ const STRATEGY_COLORS: Record<StrategyType, string> = {
   tail_sweep: 'bg-emerald-500/10 text-emerald-600 border-emerald-500/20',
   settlement_no: 'bg-rose-500/10 text-rose-600 border-rose-500/20',
   panic_fade: 'bg-purple-500/10 text-purple-600 border-purple-500/20',
+  early_favorite_no: 'bg-sky-500/10 text-sky-600 border-sky-500/20',
 };
 
 // 每类策略的回测结论，出处：docs/journal/2026-12-06-backtest-eval-rerun.md
@@ -41,6 +43,7 @@ const STRATEGY_NOTES: Record<StrategyType, string> = {
   tail_sweep: '回测 109/109；线上实际提醒 140/141，输的那一次抵掉全部盈利',
   settlement_no: '回测 283/287、+0.12%/笔，与零无差别；胜率下限 96.5% 低于打平所需的 98.5%',
   panic_fade: '112 期回测零信号，没有胜率证据',
+  early_favorite_no: '前 83 期 +12.8% ± 4.0%，留出 30 期 +0.3% ± 6.4%，未复现；按原条件记影子战绩',
 };
 
 const pct = (v: number) => `${(v * 100).toFixed(1)}%`;

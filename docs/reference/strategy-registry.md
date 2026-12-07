@@ -2,7 +2,7 @@
 title: 策略登记表：每条策略的状态、证据与晋级 / 退役条件
 type: reference
 status: active
-updated: 2026-12-06
+updated: 2026-12-07
 owner: leiger
 read_when: 新增或调整策略、改某条策略的状态（在用 / 影子 / 退役）、想知道某条策略现在凭什么在用或为什么不在用、或要判断影子记录够不够晋级时
 ---
@@ -26,7 +26,7 @@ read_when: 新增或调整策略、改某条策略的状态（在用 / 影子 / 
 
 ## 二、信号战绩
 
-带买卖方向的信号（扫尾买 YES，结算 NO 与恐慌盘买 NO）在触发时记下方向和可成交买价（`xmonitor_alerts.side / entry_price`），
+带买卖方向的信号（扫尾买 YES，结算 NO、恐慌盘与早期热门买 NO）在触发时记下方向和可成交买价（`xmonitor_alerts.side / entry_price`），
 在用和影子都记。周期结束满 1 小时后，后端取 xtracker 的 `stats.total` 作为最终条数，给该周期的信号记 `outcome`。
 
 汇总口径（`GET /api/xmonitor/strategies/track-record`，实现在 `zentrade-backend/app/xmonitor/track_record.py`）：
@@ -43,6 +43,11 @@ read_when: 新增或调整策略、改某条策略的状态（在用 / 影子 / 
 周期未开始时还会退化成「差距 ≥ `min_gap` 就报」。现在节奏统一按「本周期条数 ÷ 已过天数」算（`poller.pace_per_day`），
 周期未开始或节奏为 0 时不评估。
 
+xtracker 的计数会在不报错的情况下落后数小时（[2026-12-07 的一次](../journal/2026-12-07-xtracker-lag.md)停更约 12 小时），
+期间的沉默时长和差距都是假的。每轮评估前先做一次核对（`poller.count_contradicted_by_market`）：
+任一已开始周期里，YES ≥1¢ 的最低区间下限比我们的计数高出 max(20, 2 × 按节奏预计的剩余条数) 以上，本轮所有策略都不评估。
+这个核对只能发现市场已经明显走在前面的情况，落后幅度小的时候发现不了。
+
 ## 三、登记表
 
 ### 有后端实例的
@@ -53,6 +58,7 @@ read_when: 新增或调整策略、改某条策略的状态（在用 / 影子 / 
 | 扫尾 99% | `default-tail-99` | 影子 | 109/109，+0.25%/笔 | 入场约 99.75¢，输一次抵 400 笔；胜率下限 96.6%，低于打平所需的 99.75%。线上历史提醒的实际战绩是 140/141（均价 99.3¢，最近成交价口径），输的一次是结算前 15 分钟计数冲出区间 |
 | 结算 NO 动态 gap | `default-settle-12h` | 影子 | 线上参数（2.5×、差距下限 40）：283/287，+0.12%/笔，按期 +0.43% ± 0.49% | 与零无差别；胜率下限 96.5%，低于打平所需的 98.5%；亏损都发生在发推节奏突然翻倍时。44 期真实盘口口径是 86/87、−0.01%/笔 |
 | 恐慌盘 | `default-panic-2h` | 影子 | 零信号 | 没有任何样本 |
+| 早期热门买 NO | `default-early-no` | 影子 | 每期每区间只买一次的口径（[journal](../journal/2026-12-07-crossing-and-calibration.md)）：前 83 期 152/181，按期 +9.9% ± 3.5%；留出 30 期 55/70，按期 +0.4% ± 6.0% | 留出样本未复现，按原条件（距结算 ≥72 小时、中值 ≥20¢、周期不超过 8 天）记影子战绩。入场约 77¢，攒证据比 99¢ 的策略快。默认参数不要改，改了就新建实例 |
 
 Musk Quant 的模型提醒（阶段、VR 排名、中心区间价格等，`zentrade-backend/app/quant/engine.py`）不是策略实例，没有状态字段。
 它们只报事实并注明「模型概率与 VR 在回测中未胜过市场」，不给买卖建议。
@@ -61,8 +67,7 @@ Musk Quant 的模型提醒（阶段、VR 排名、中心区间价格等，`zentr
 
 | 项 | 要回答的问题 | 现状 |
 |---|---|---|
-| 按钱包拆分盈亏 | 这个市场里赚钱的是谁：抢速度的机器人、挂单方，还是提前买入的人 | 未开始；已拉取的成交没有保留钱包地址，需要重新拉取 |
-| 早期热门区间买 NO | 距结算 ≥72 小时、中值 ≥20¢ 的区间是否被高估 | 前 83 期 +12.8% ± 4.0%，留出 30 期 +0.3% ± 6.4%，未复现（[journal](../journal/2026-12-07-crossing-and-calibration.md)）。要继续就按原条件做成影子实例，不改条件 |
+| 按钱包拆分盈亏 | 这个市场里赚钱的是谁：抢速度的机器人、挂单方，还是提前买入的人 | 未开始；已拉取的成交没有保留钱包地址，需要用 BitQuery 密钥重新拉取。2026-12-07 试过的免密钥来源都不可用（Polymarket data-api 返回 410，Goldsky 子图返回 429） |
 
 ### 已否定
 
@@ -93,7 +98,7 @@ Musk Quant 的模型提醒（阶段、VR 排名、中心区间价格等，`zentr
 ## 五、新增一条策略要改哪里
 
 1. `zentrade-backend/app/xmonitor/strategy.py`：评估函数；带买卖方向的要给 `AlertCandidate` 填 `side` 与 `entry_price`。
-2. `zentrade-backend/app/xmonitor/models.py` 与 `database.py`：`StrategyType`、表的 `CHECK` 约束、需要的话加种子实例（状态填 `shadow`）。
-3. `zentrade-app/src/types/xmonitor.ts` 与 `StrategyList.tsx`：类型、标签、图标、回测结论一句话。
+2. `zentrade-backend/app/xmonitor/models.py` 与 `database.py`：`StrategyType`、需要的话加种子实例（状态填 `shadow`）。表上没有类型白名单，类型由接口层校验。
+3. `zentrade-app/src/types/xmonitor.ts`、`StrategyList.tsx`、`StrategyManager.tsx`、`AlertTimeline.tsx`：类型、标签、图标、参数表单、回测结论一句话。
 4. `scripts/backtest-strategies.py`：同一条规则的回测，参数与线上默认值保持一致。
 5. 本表第三节加一行。

@@ -13,7 +13,7 @@ from app.database import get_db, fetchall
 XMONITOR_SCHEMA = """
 CREATE TABLE IF NOT EXISTS xmonitor_strategy_instances (
     id             TEXT PRIMARY KEY,
-    strategy_type  TEXT NOT NULL CHECK(strategy_type IN ('silent_period','tail_sweep','settlement_no','panic_fade')),
+    strategy_type  TEXT NOT NULL,
     name           TEXT NOT NULL,
     enabled        INTEGER NOT NULL DEFAULT 1,
     params         TEXT NOT NULL DEFAULT '{}',
@@ -135,7 +135,8 @@ VALUES
     ('default-silent-6h',  'silent_period',  '沉默6h提醒',      1, '{"silence_hours":6,"remind_interval_minutes":60}',                       '{now}', '{now}', 'live'),
     ('default-tail-99',    'tail_sweep',     '扫尾99%',         1, '{"min_yes_price":99}',                                                    '{now}', '{now}', 'shadow'),
     ('default-settle-12h', 'settlement_no',  '结算NO 动态gap',   1, '{"remaining_hours":72,"min_gap":40,"pace_multiple":2.5,"max_no_price":99.5,"remind_interval_minutes":120}', '{now}', '{now}', 'shadow'),
-    ('default-panic-2h',   'panic_fade',     '恐慌盘2h/50gap',  1, '{"remaining_hours":2,"min_gap":50,"min_yes_price":5}',                    '{now}', '{now}', 'shadow');
+    ('default-panic-2h',   'panic_fade',     '恐慌盘2h/50gap',  1, '{"remaining_hours":2,"min_gap":50,"min_yes_price":5}',                    '{now}', '{now}', 'shadow'),
+    ('default-early-no',   'early_favorite_no', '早期热门买NO',  1, '{"min_remaining_hours":72,"min_mid_price":20,"max_period_days":8}',       '{now}', '{now}', 'shadow');
 """
 
 # 策略状态：live 推送；shadow 照常算信号并落库、不推送；retired 不评估。
@@ -230,6 +231,40 @@ async def _migrate_stage_and_outcome_columns(db: aiosqlite.Connection) -> None:
                 await db.execute(f"ALTER TABLE xmonitor_alerts ADD COLUMN {col} {decl}")
 
 
+async def _migrate_drop_strategy_type_check(db: aiosqlite.Connection) -> None:
+    """老库的 strategy_type 带 CHECK 白名单，新增策略类型会插不进去；类型校验已由接口层负责，这里去掉约束。
+
+    SQLite 改不了约束，只能重建表。提醒表以 ON DELETE CASCADE 引用本表，
+    所以必须先关外键再 DROP，否则历史提醒会被级联删掉。幂等。"""
+    rows = await fetchall(
+        db, "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'xmonitor_strategy_instances'")
+    if not rows or "CHECK(strategy_type" not in str(rows[0]["sql"]):
+        return
+    cols = "id, strategy_type, name, enabled, params, created_at, updated_at, stage"
+    await db.commit()
+    await db.execute("PRAGMA foreign_keys=OFF")
+    try:
+        await db.executescript(f"""
+            BEGIN;
+            CREATE TABLE xmonitor_strategy_instances_new (
+                id             TEXT PRIMARY KEY,
+                strategy_type  TEXT NOT NULL,
+                name           TEXT NOT NULL,
+                enabled        INTEGER NOT NULL DEFAULT 1,
+                params         TEXT NOT NULL DEFAULT '{{}}',
+                created_at     TEXT NOT NULL,
+                updated_at     TEXT NOT NULL,
+                stage          TEXT NOT NULL DEFAULT 'live'
+            );
+            INSERT INTO xmonitor_strategy_instances_new ({cols}) SELECT {cols} FROM xmonitor_strategy_instances;
+            DROP TABLE xmonitor_strategy_instances;
+            ALTER TABLE xmonitor_strategy_instances_new RENAME TO xmonitor_strategy_instances;
+            COMMIT;
+        """)
+    finally:
+        await db.execute("PRAGMA foreign_keys=ON")
+
+
 async def _migrate_default_stages(db: aiosqlite.Connection) -> None:
     """一次性把没有正期望证据的默认实例转成影子（不推送，只记战绩）。
 
@@ -268,6 +303,7 @@ async def init_xmonitor_db():
         await db.executescript(MIGRATIONS_SCHEMA)
         # 补列要在种子之前：种子语句写了 stage 列
         await _migrate_stage_and_outcome_columns(db)
+        await _migrate_drop_strategy_type_check(db)
         seed = SEED_STRATEGIES.replace("{now}", _now_iso())
         await db.executescript(seed)
         await _migrate_xmonitor_trade_records(db)

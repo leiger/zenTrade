@@ -10,8 +10,7 @@ import {
   AlertTriangle,
   Zap,
   Bell,
-  Loader2,
-} from 'lucide-react';
+  Loader2, TrendingDown } from 'lucide-react';
 import { format, isToday, isYesterday } from 'date-fns';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -58,6 +57,12 @@ const STRATEGY_CONFIG: Record<StrategyType, {
     dotColor: 'bg-purple-500',
     badgeBg: 'bg-purple-500/10 text-purple-600 dark:text-purple-400 border-purple-500/20',
     cardBorder: 'border-purple-500/15 hover:border-purple-500/30',
+  },
+  early_favorite_no: {
+    icon: TrendingDown,
+    dotColor: 'bg-sky-500',
+    badgeBg: 'bg-sky-500/10 text-sky-600 dark:text-sky-400 border-sky-500/20',
+    cardBorder: 'border-sky-500/15 hover:border-sky-500/30',
   },
 };
 

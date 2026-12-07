@@ -70,3 +70,34 @@ def test_pace_per_day():
     # 未开始 / 不知道开始时间 → 0，settlement_no 据此不评估
     assert pace_per_day(0, now + timedelta(hours=1), now) == 0.0
     assert pace_per_day(10, None, now) == 0.0
+
+
+def test_push_is_gone_only_for_404_410():
+    from app.xmonitor.push import is_gone
+
+    class Resp:
+        def __init__(self, code):
+            self.status_code = code
+
+    class Err(Exception):
+        def __init__(self, code=None):
+            self.response = Resp(code) if code else None
+
+    assert is_gone(Err(410)) and is_gone(Err(404))
+    assert not is_gone(Err(500)) and not is_gone(Err()) and not is_gone(ValueError("x"))
+
+
+def test_count_contradicted_by_market():
+    from app.xmonitor.poller import count_contradicted_by_market
+
+    def b(lower, yes):
+        return {"lower_bound": lower, "yes_price": yes}
+
+    # 2026-12-07 实例：计数 63，市场把 115 以下全部定价为零
+    stale = [b(40, 0.05), b(65, 0.05), b(90, 0.05), b(115, 61), b(140, 34)]
+    assert count_contradicted_by_market(63, stale, 16.6)
+    # 正常：紧邻计数的区间仍有价格
+    assert not count_contradicted_by_market(63, [b(40, 0.5), b(65, 30), b(90, 50)], 16.6)
+    # 周期早期预计还有很多条，市场中心远高于计数是正常的
+    assert not count_contradicted_by_market(50, [b(200, 5), b(220, 30)], 250)
+    assert not count_contradicted_by_market(63, [], 16.6)

@@ -22,6 +22,11 @@ export function usePushNotifications() {
       if (!reg) return;
       const sub = await reg.pushManager.getSubscription();
       setSubscribed(!!sub);
+      // 后端会删掉推送服务判定失效的订阅；浏览器里还有订阅时每次重新登记，保证两边一致
+      const json = sub?.toJSON();
+      if (json?.endpoint && json.keys?.p256dh && json.keys?.auth) {
+        await subscribePush(json.endpoint, json.keys.p256dh, json.keys.auth);
+      }
     } catch {
       // ignore
     }
