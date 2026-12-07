@@ -1,50 +1,12 @@
 'use client';
 
 import Link from 'next/link';
-import {
-  Ban,
-  BookOpen,
-  Clock3,
-  ClipboardList,
-  Flame,
-  Ruler,
-  ShieldAlert,
-  Skull,
-  TrendingUp,
-  type LucideIcon,
-} from 'lucide-react';
+import { BookOpen, ClipboardList, Skull, TrendingUp } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
+import { VerifiedRules } from '@/components/modules/musk-quant/VerifiedRules';
 import { useMuskQuantAnalysis } from '@/hooks/useMuskQuantAnalysis';
 import { cn } from '@/lib/utils';
-
-/** 回测铁律：来自 docs/strategy-backtest-2026-07-07.md 的可执行结论 */
-const BACKTEST_RULES: { Icon: LucideIcon; iconCls: string; title: string; detail: string }[] = [
-  {
-    Icon: Ban,
-    iconCls: 'text-rose-500',
-    title: 'T-72h 前禁止按 VR 入场',
-    detail: '回测 0/7 全灭。早期 µ 噪声下「VR 最高」恰是模型错得最离谱的区间——不是少买，是不买。',
-  },
-  {
-    Icon: Clock3,
-    iconCls: 'text-amber-500',
-    title: 'VR 主仓只在 T-48h ~ T-24h',
-    detail: '利润呈彩票型（靠个别高倍命中）。仓位 ≤ 计划资金 25%，跑满 20 期再决定加码。',
-  },
-  {
-    Icon: Ruler,
-    iconCls: 'text-teal-500',
-    title: '结算 NO 只做动态 gap',
-    detail: '所需条数 ≥ 2.5 × 当前节奏 × 剩余天数才入场。98¢+ 捡钢镚，一次黑天鹅要 ~56 笔盈利来填，仓位必须小。',
-  },
-  {
-    Icon: Flame,
-    iconCls: 'text-orange-500',
-    title: '沉默 6h → 爆发 2.3× 基线',
-    detail: '本数据集最扎实的信号（n=130）。沉默期关注中心上方相邻区间的低价 YES，等爆发兑现。',
-  },
-];
 
 /** 止盈阶梯（移植原站规则） */
 const TAKE_PROFIT_LADDER = [
@@ -54,7 +16,7 @@ const TAKE_PROFIT_LADDER = [
 ];
 
 /**
- * 右侧策略方案面板：当前阶段纪律 + 回测铁律 + 止盈阶梯。
+ * 策略方案面板：当前阶段纪律 + 回测结论 + 止盈阶梯（阶段纪律与止盈阶梯移植自原站，未回测）。
  * 阶段部分随剩余时间实时切换，静态规则给出「为什么」防止临场变形。
  */
 export function StrategyPlanPanel() {
@@ -100,27 +62,7 @@ export function StrategyPlanPanel() {
         </Card>
       )}
 
-      {/* 回测铁律 */}
-      <Card>
-        <CardHeader className="pb-2">
-          <CardTitle className="flex items-center gap-2 text-base">
-            <ShieldAlert className="h-4 w-4 text-amber-500" />
-            回测铁律
-            <span className="text-xs font-normal text-muted-foreground">2026-07-07 · n=8 期</span>
-          </CardTitle>
-        </CardHeader>
-        <CardContent className="space-y-3.5">
-          {BACKTEST_RULES.map((r) => (
-            <div key={r.title} className="space-y-1">
-              <p className="flex items-center gap-2 text-sm font-semibold">
-                <r.Icon className={cn('h-4 w-4 shrink-0', r.iconCls)} />
-                {r.title}
-              </p>
-              <p className="pl-6 text-sm leading-relaxed text-muted-foreground">{r.detail}</p>
-            </div>
-          ))}
-        </CardContent>
-      </Card>
+      <VerifiedRules />
 
       {/* 止盈阶梯 */}
       <Card>
@@ -155,7 +97,7 @@ export function StrategyPlanPanel() {
       </Card>
 
       <Link
-        href="/x-monitor?tab=guide"
+        href="/x-monitor?tab=research&view=guide"
         scroll={false}
         className="flex items-center justify-center gap-1.5 rounded-lg border border-border/50 px-3 py-2.5 text-sm text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
       >

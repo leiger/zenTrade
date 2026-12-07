@@ -1,6 +1,15 @@
+---
+title: 策略回测报告（2026-07-07，last-trade 口径）
+type: journal
+status: frozen
+date: 2026-07-07
+owner: leiger
+read_when: 追溯 X Monitor 四个事件策略与 VR 主仓策略的 7 月回测结论、settlement_no 动态 gap 的来历时（注意价格口径偏乐观）
+---
+
 # 策略回测报告 — 2026-07-07
 
-> 回测脚本：[`scripts/backtest-strategies.py`](../scripts/backtest-strategies.py)（可重跑）
+> 回测脚本：[`scripts/backtest-strategies.py`](../../scripts/backtest-strategies.py)（可重跑）
 > 覆盖策略：X Monitor 4 个事件型策略（含新旧参数对比）+ Musk Quant VR 主仓策略
 > 结论已落地的代码：`63f7f53`（settlement_no 动态 gap）
 

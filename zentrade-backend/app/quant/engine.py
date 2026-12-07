@@ -361,27 +361,27 @@ def evaluate_buckets(
     return out
 
 
-# ── 操作阶段（§5.2）─────────────────────────────────────
+# ── 结算倒计时阶段（§5.2）──────────────────────────────
 
+# 112 期回测里模型没有比市场准（见 docs/journal/2026-12-06-strategy-backtest-trades.md），
+# 所以推送只报事实，不给买卖建议；凡是用到模型概率 / VR 的提醒都带上这句。
+MODEL_NOTE = "模型概率与 VR 在回测中未胜过市场，仅供参考。"
+
+# (key, 剩余天数下限, 上限, 标题, 原站标称的 µ 误差——未回测)
 PHASES = [
-    ("phase_final", 0.0, 0.5, "最终阶段 · 临近结算",
-     "µ 高度确定（±8 条）。亏损仓位现在出，不再等（死亡陷阱：「再等等看」）；盈利仓位持有到期；>85¢ 可全部止盈。"),
-    ("phase_hold2", 0.5, 1.0, "止盈评估阶段",
-     "µ 非常稳定。中心 >75¢ → 卖 50% 锁利剩余博到期 $1；>85¢ → 大部分止盈；亏损仓位且 VR<0.8 → 死区（BJ 17:30）出场不拖延。"),
-    ("phase_hold1", 1.0, 1.5, "持仓评估阶段",
-     "µ 精度较高（±12 条）。检查：持仓 VR 是否 ≥1.0、µ 是否仍在区间内；换仓在死区 BJ 17:30 执行；µ 偏移 >1.5σ（约 25-30 条）才考虑换仓。"),
-    ("phase_entry2", 1.5, 2.5, "主力建仓窗口",
-     "µ 精度提升（±20 条），最佳入场时机。VR<1 不要为了入场而入场；中心高估则主仓移至更高 VR 区间。"),
-    ("phase_entry1", 2.5, 3.0, "建仓窗口开启（早期）",
-     "µ 不确定性大（±50 条）。无正期望（VR<1）→ 观望；否则轻仓 ≤25% 试探；等 1.5-2 天 µ 稳定后再加主仓。"),
+    ("phase_final", 0.0, 0.5, "距结算不足 12 小时", "±8 条"),
+    ("phase_hold2", 0.5, 1.0, "距结算 12–24 小时", "±8 条"),
+    ("phase_hold1", 1.0, 1.5, "距结算 1–1.5 天", "±12 条"),
+    ("phase_entry2", 1.5, 2.5, "距结算 1.5–2.5 天", "±20 条"),
+    ("phase_entry1", 2.5, 3.0, "距结算 2.5–3 天", "±50 条"),
 ]
 
 
 def phase_alert(remaining_days: float, structure_text: str) -> AlertCandidate | None:
-    for key, lo, hi, title, text in PHASES:
+    for key, lo, hi, title, mu_error in PHASES:
         if lo <= remaining_days < hi:
             return AlertCandidate(key=key, level="info", title=f"⏰ {title}",
-                                  detail=f"{text}{structure_text}")
+                                  detail=f"原站标称 µ 误差 {mu_error}（未回测）。{structure_text}")
     return None
 
 
@@ -412,15 +412,12 @@ def build_alerts(
     def fmt(p: BucketEval) -> str:
         return f"{p.label}（VR {p.vr:.2f} / 买入 {p.ask_pct:.1f}¢ / 模型 {p.model_prob:.1f}%）"
 
-    # 三层入场结构（用于阶段提醒与价值比机会正文）
+    # VR 最高的区间（modelProb ≥ 10），只作为事实写进阶段提醒
     by_vr = sorted([p for p in probs if p.price_pct > 0 and p.model_prob > 0],
                    key=lambda p: p.vr, reverse=True)
     main = next((p for p in by_vr if p.model_prob >= 10), None)
     main_vr = main.vr if main else 0.0
-    verdict = ("✅ 有入场价值，可执行建仓" if main_vr >= 1.2
-               else "🟡 勉强可入，等更好时机" if main_vr >= 1.0
-               else "❌ 无正期望入场点，等待价格回调")
-    structure_text = f" 当前主仓候选：{fmt(main)}。{verdict}" if main else ""
+    structure_text = f"模型落点 ~{round(mu)} 条" + (f"，VR 最高区间：{fmt(main)}" if main else "") + f"。{MODEL_NOTE}"
 
     # 1. 操作阶段提醒（每阶段一次，key 固定）
     pa = phase_alert(remaining_days, structure_text)
@@ -428,7 +425,7 @@ def build_alerts(
         pa.event_slug = event_slug
         alerts.append(pa)
 
-    # 2. 中心区间高估（负EV）：买入按 ask 计
+    # 2. 中心区间买入价高于模型概率：买入按 ask 计
     center_overpriced = bool(center and center.ask_pct > 35 and center.vr < 1)
     if center and center_overpriced:
         alternatives = "、".join(
@@ -438,9 +435,9 @@ def build_alerts(
         )
         alerts.append(AlertCandidate(
             key=f"center_overpriced_{center.label}_{math.floor(center.ask_pct)}",
-            level="danger", title="⚠️ 中心区间定价偏高，负EV",
-            detail=(f"预测正确 ≠ 下注正确：{center.label} 买入价 {center.ask_pct:.1f}¢ 高于模型概率，"
-                    f"买入是负EV操作。更划算的区间：{alternatives or '暂无'}。建议主仓移至价值比最高的相邻区间。"),
+            level="warning", title="⚠️ 中心区间买入价高于模型概率",
+            detail=(f"{center.label} 买入价 {center.ask_pct:.1f}¢，模型概率 {center.model_prob:.1f}%"
+                    f"（VR {center.vr:.2f}）。VR 较高的区间：{alternatives or '暂无'}。{MODEL_NOTE}"),
             event_slug=event_slug,
         ))
 
@@ -454,9 +451,8 @@ def build_alerts(
             side = "上" if dist_top < dist_bottom else "下"
             alerts.append(AlertCandidate(
                 key=f"boundary_{center.label}_{math.floor(mu / 5)}",
-                level="danger", title=f"🚨 落点接近区间{side}边界",
-                detail=(f"预测落点 ~{round(mu)} 条距 {center.label} {side}沿仅 {round(nearest)} 条"
-                        f"（µ 误差约 ±10 条），边界两侧都有实质概率。建议在{side}方相邻区间补建保护仓。"),
+                level="warning", title=f"🚨 模型落点接近区间{side}边界",
+                detail=(f"模型落点 ~{round(mu)} 条，距 {center.label} {side}沿 {round(nearest)} 条。{MODEL_NOTE}"),
                 event_slug=event_slug,
             ))
 
@@ -468,47 +464,44 @@ def build_alerts(
             alerts.append(AlertCandidate(
                 key=f"pace_slow_{bj_date_key(now)}",
                 level="warning", title="📉 马斯克今天发推异常少",
-                detail=(f"今日外推全天约 {round(est)} 条，日均 {pace:.1f} 条/天，今天不到一半。"
-                        f"µ 可能虚高约 14 条。单日沉默不要立刻换仓，等死区（BJ 17:30）后再重估。"),
+                detail=f"今日外推全天约 {round(est)} 条，本期日均 {pace:.1f} 条/天，今天不到一半。",
                 event_slug=event_slug,
             ))
         elif est / pace > 1.9:
             alerts.append(AlertCandidate(
                 key=f"pace_fast_{bj_date_key(now)}",
                 level="warning", title="📈 马斯克今天发推异常多",
-                detail=(f"今日外推全天约 {round(est)} 条，日均 {pace:.1f} 条/天，今天近两倍。"
-                        f"价格正在上涨，不追仓。BJ 14:00 是全天止盈最佳时机，+30% 可考虑减仓 30–50%。"),
+                detail=f"今日外推全天约 {round(est)} 条，本期日均 {pace:.1f} 条/天，今天近两倍。",
                 event_slug=event_slug,
             ))
 
-    # 6. 价值比机会
+    # 6. 价值比排名（回测：VR 最高区间命中率 10–20%，不是入场依据）
     opp = sorted((p for p in probs if p.vr >= 1.2 and p.model_prob >= 3),
                  key=lambda p: p.vr, reverse=True)
     if opp and (main_vr >= 1.5 or (center_overpriced and main_vr >= 1.2)):
         top = "；".join(fmt(p) for p in opp[:4])
         alerts.append(AlertCandidate(
             key=f"vr_opp_{opp[0].label}_{math.floor(opp[0].ask_pct)}",
-            level="success" if main_vr >= 1.5 else "info",
-            title="💡 价值比机会（入场结构建议）",
-            detail=f"各区间价值比排名：{top}。只有 VR≥1.0 的区间才有正期望。{verdict}",
+            level="info",
+            title="💡 模型价值比排名",
+            detail=f"各区间价值比（按买入价）：{top}。{MODEL_NOTE}",
             event_slug=event_slug,
         ))
 
-    # 7/8. 止盈信号（<1.5 天，卖出按 bid 计）
+    # 7/8. 中心区间可卖价越过 65¢ / 75¢（<1.5 天，按 bid 计）
     if center and remaining_days < 1.5:
         if center.bid_pct >= 75:
             alerts.append(AlertCandidate(
                 key=f"tp_high_{center.label}",
-                level="success", title="💰 止盈信号（高位）",
-                detail=(f"中心区间 {center.label} 可卖价（bid）{center.bid_pct:.1f}¢：卖出 50% 锁利，"
-                        f"剩余博到期 $1；>85¢ 时可大部分止盈。"),
+                level="info", title="💰 中心区间可卖价 ≥ 75¢",
+                detail=f"模型中心区间 {center.label} 可卖价（bid）{center.bid_pct:.1f}¢。",
                 event_slug=event_slug,
             ))
         elif center.bid_pct >= 65:
             alerts.append(AlertCandidate(
                 key=f"tp_mid_{center.label}",
-                level="info", title="💰 可轻度止盈",
-                detail=f"中心区间 {center.label} 可卖价（bid）{center.bid_pct:.1f}¢：建议减仓 20–30%，锁定部分收益。",
+                level="info", title="💰 中心区间可卖价 ≥ 65¢",
+                detail=f"模型中心区间 {center.label} 可卖价（bid）{center.bid_pct:.1f}¢。",
                 event_slug=event_slug,
             ))
 
@@ -520,9 +513,9 @@ def build_alerts(
                         if p.lower <= current <= (p.upper if p.upper is not None else 9999)), None)
             alerts.append(AlertCandidate(
                 key=f"overshot_{math.floor(current / 20)}",
-                level="danger", title="⚠️ 当前发推数已超出落点区间上限",
-                detail=(f"当前 {current} 条，超过中心 {center.label} 上限 {center_max} 条。"
-                        f"新落点可能是：{fmt(nxt) if nxt else '待模型更新'}。检查持仓，评估是否换仓。"),
+                level="warning", title="⚠️ 当前发推数已超出模型中心区间上限",
+                detail=(f"当前 {current} 条，超过模型中心 {center.label} 上限 {center_max} 条。"
+                        f"当前所在区间：{fmt(nxt) if nxt else '无对应区间'}。"),
                 event_slug=event_slug,
             ))
 

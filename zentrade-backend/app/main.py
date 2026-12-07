@@ -1,12 +1,13 @@
 import os
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
 from app import models
 
 from app.database import init_db
 from app.seed import seed_data
+from app.security import require_session
 from app.routers import theses, snapshots, follow_ups, accounts, assets, holdings, adjustments, market_data, auth
 from app.xmonitor.database import init_xmonitor_db
 from app.xmonitor.router import router as xmonitor_router
@@ -42,20 +43,25 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-app.include_router(theses.router, prefix="/api")
-app.include_router(snapshots.router, prefix="/api")
-app.include_router(follow_ups.router, prefix="/api")
-app.include_router(accounts.router, prefix="/api")
-app.include_router(assets.router, prefix="/api")
-app.include_router(holdings.router, prefix="/api")
-app.include_router(adjustments.router, prefix="/api")
-app.include_router(market_data.router, prefix="/api")
+# 除登录 / 注册和 /health 外，所有业务路由都要求有效会话（含 /api/xmonitor/ws 与 web-push 订阅接口）
+PROTECTED = [Depends(require_session)]
+
+# 公开：登录 / 注册
 app.include_router(auth.router, prefix="/api")
-app.include_router(xmonitor_router, prefix="/api")
-app.include_router(quant_router, prefix="/api")
+
+app.include_router(theses.router, prefix="/api", dependencies=PROTECTED)
+app.include_router(snapshots.router, prefix="/api", dependencies=PROTECTED)
+app.include_router(follow_ups.router, prefix="/api", dependencies=PROTECTED)
+app.include_router(accounts.router, prefix="/api", dependencies=PROTECTED)
+app.include_router(assets.router, prefix="/api", dependencies=PROTECTED)
+app.include_router(holdings.router, prefix="/api", dependencies=PROTECTED)
+app.include_router(adjustments.router, prefix="/api", dependencies=PROTECTED)
+app.include_router(market_data.router, prefix="/api", dependencies=PROTECTED)
+app.include_router(xmonitor_router, prefix="/api", dependencies=PROTECTED)
+app.include_router(quant_router, prefix="/api", dependencies=PROTECTED)
 
 
-@app.get("/api/tags")
+@app.get("/api/tags", dependencies=PROTECTED)
 async def list_tags():
     from app.database import get_db, fetchall
     db = await get_db()
@@ -66,7 +72,7 @@ async def list_tags():
         await db.close()
 
 
-@app.post("/api/tags", status_code=201)
+@app.post("/api/tags", status_code=201, dependencies=PROTECTED)
 async def create_tag(body: models.TagCreate):
     import uuid
     from app.database import get_db, fetchall
@@ -83,7 +89,7 @@ async def create_tag(body: models.TagCreate):
         await db.close()
 
 
-@app.delete("/api/tags/{tag_id}", status_code=204)
+@app.delete("/api/tags/{tag_id}", status_code=204, dependencies=PROTECTED)
 async def delete_tag(tag_id: str):
     from app.database import get_db, fetchall
     db = await get_db()

@@ -5,3 +5,6 @@ __pycache__/
 *.db-shm
 *.db-wal
 .git
+tests/
+.pytest_cache/
+requirements-dev.txt

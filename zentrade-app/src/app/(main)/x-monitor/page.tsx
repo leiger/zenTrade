@@ -12,41 +12,45 @@ import { HistoryDialog } from '@/components/modules/x-monitor/HistoryDialog';
 import { PostActivityHeatmap } from '@/components/modules/x-monitor/PostActivityHeatmap';
 import { StrategyNotes } from '@/components/modules/x-monitor/StrategyNotes';
 import { TradeHistory } from '@/components/modules/x-monitor/TradeHistory';
+import { MarketBoard } from '@/components/modules/musk-quant/MarketBoard';
 import { MarketOverview } from '@/components/modules/musk-quant/MarketOverview';
 import { ProbabilityAnalysis } from '@/components/modules/musk-quant/ProbabilityAnalysis';
 import { MorphologyCompare } from '@/components/modules/musk-quant/MorphologyCompare';
 import { PositionManager } from '@/components/modules/musk-quant/PositionManager';
 import { StrategyGuide } from '@/components/modules/musk-quant/StrategyGuide';
 import { StrategyPlanPanel } from '@/components/modules/musk-quant/StrategyPlanPanel';
+import { VerifiedRules } from '@/components/modules/musk-quant/VerifiedRules';
 import { useXMonitorStore } from '@/lib/xmonitor-store';
 import { useMuskQuantStore } from '@/lib/musk-quant-store';
 import { useMuskQuantAnalysis } from '@/hooks/useMuskQuantAnalysis';
-import { mapStatus, importMuskTweets, normalizeBrowserApiBase } from '@/lib/xmonitor-api';
+import { mapStatus, importMuskTweets } from '@/lib/xmonitor-api';
+import { apiWebSocketUrl } from '@/lib/api-base';
 import type { MonitorAlert, StrategyInstance, StrategyType } from '@/types/xmonitor';
 import { STRATEGY_TYPE_LABELS } from '@/types/xmonitor';
 import { Separator } from '@/components/ui/separator';
-
-const WS_BASE = normalizeBrowserApiBase(
-  process.env.NEXT_PUBLIC_API_URL || 'http://127.0.0.1:8000/api',
-).replace(/^http/, 'ws');
 
 const FILTER_OPTIONS: { value: string; label: string }[] = [
   { value: 'all', label: 'All' },
   ...Object.entries(STRATEGY_TYPE_LABELS).map(([k, v]) => ({ value: k, label: v })),
 ];
 
-/** 合并后的 Tab 集合：X Monitor 骨架 + Musk Quant 各分析面 */
-const TAB_VALUES = [
-  'overview',
-  'probability',
-  'morphology',
-  'rhythm',
-  'alerts',
-  'positions',
-  'strategies',
-  'guide',
-] as const;
+/** 一级 Tab：日常只看前三个；模型与分析类内容收进 Research */
+const TAB_VALUES = ['overview', 'alerts', 'positions', 'research', 'strategies'] as const;
 type TabValue = (typeof TAB_VALUES)[number];
+
+/** Research 下的子视图（URL 参数 view） */
+const RESEARCH_VIEWS = [
+  { value: 'model', label: 'Model' },
+  { value: 'probability', label: 'Probability' },
+  { value: 'morphology', label: 'Morphology' },
+  { value: 'rhythm', label: 'Rhythm' },
+  { value: 'guide', label: 'Guide' },
+] as const;
+type ResearchView = (typeof RESEARCH_VIEWS)[number]['value'];
+
+function isResearchView(v: string | null): v is ResearchView {
+  return RESEARCH_VIEWS.some((r) => r.value === v);
+}
 
 /** 从 Polymarket 市场链接提取 event slug（tracking ↔ quant 市场联动用） */
 function slugFromMarketLink(link: string | null | undefined): string {
@@ -74,6 +78,7 @@ function XMonitorContent() {
     status,
     alerts,
     strategies,
+    trackRecords,
     loading,
     refreshing,
     alertFilter,
@@ -113,19 +118,34 @@ function XMonitorContent() {
   const [importing, setImporting] = useState(false);
   const wsRef = useRef<WebSocket | null>(null);
 
-  // Tab 状态放 URL（可分享/刷新保持），非法值回退 overview
+  // Tab 状态放 URL（可分享/刷新保持）。旧链接 ?tab=probability 等映射到 Research 的对应子视图
   const rawTab = searchParams.get('tab');
-  const activeTab: TabValue = TAB_VALUES.includes(rawTab as TabValue)
-    ? (rawTab as TabValue)
-    : 'overview';
+  const rawView = searchParams.get('view');
+  const legacyView = isResearchView(rawTab) ? rawTab : null;
+  const activeTab: TabValue = legacyView
+    ? 'research'
+    : TAB_VALUES.includes(rawTab as TabValue)
+      ? (rawTab as TabValue)
+      : 'overview';
+  const researchView: ResearchView = legacyView ?? (isResearchView(rawView) ? rawView : 'model');
 
-  const handleTabChange = useCallback(
-    (value: string) => {
+  const setUrlParams = useCallback(
+    (next: Record<string, string | null>) => {
       const params = new URLSearchParams(searchParams.toString());
-      params.set('tab', value);
+      Object.entries(next).forEach(([k, v]) => (v === null ? params.delete(k) : params.set(k, v)));
       router.replace(`${pathname}?${params.toString()}`, { scroll: false });
     },
     [searchParams, router, pathname],
+  );
+
+  const handleTabChange = useCallback(
+    (value: string) => setUrlParams({ tab: value, view: null }),
+    [setUrlParams],
+  );
+
+  const handleResearchViewChange = useCallback(
+    (value: string) => setUrlParams({ tab: 'research', view: value }),
+    [setUrlParams],
   );
 
   const handleImport = useCallback(async () => {
@@ -163,7 +183,7 @@ function XMonitorContent() {
   }, [searchParams, setHighlightAlertId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
-    const ws = new WebSocket(`${WS_BASE}/xmonitor/ws`);
+    const ws = new WebSocket(apiWebSocketUrl('/xmonitor/ws'));
     wsRef.current = ws;
 
     ws.onmessage = (event) => {
@@ -289,16 +309,13 @@ function XMonitorContent() {
         <Tabs value={activeTab} onValueChange={handleTabChange} className="w-full">
           <TabsList className="mb-4 flex-wrap h-auto">
             <TabsTrigger value="overview">Overview</TabsTrigger>
-            <TabsTrigger value="probability">Probability</TabsTrigger>
-            <TabsTrigger value="morphology">Morphology</TabsTrigger>
-            <TabsTrigger value="rhythm">Rhythm</TabsTrigger>
             <TabsTrigger value="alerts">Alerts</TabsTrigger>
             <TabsTrigger value="positions">Positions</TabsTrigger>
+            <TabsTrigger value="research">Research</TabsTrigger>
             <TabsTrigger value="strategies">Strategies</TabsTrigger>
-            <TabsTrigger value="guide">Guide</TabsTrigger>
           </TabsList>
 
-          {/* Overview：量化市场概览 + 右侧策略方案面板 */}
+          {/* Overview：只放事实（计数 / 盘口）与回测结论 */}
           <TabsContent value="overview" className="space-y-4">
             {quantMismatch && analysis && (
               <div className="rounded-lg border border-amber-500/30 bg-amber-500/5 px-4 py-3 text-sm text-amber-600 dark:text-amber-400">
@@ -306,24 +323,9 @@ function XMonitorContent() {
               </div>
             )}
             <div className="grid gap-4 items-start xl:grid-cols-[minmax(0,1fr)_320px]">
-              <MarketOverview />
-              <StrategyPlanPanel />
+              <MarketBoard />
+              <VerifiedRules />
             </div>
-          </TabsContent>
-
-          {/* Probability：VR 表 / 时速雷达 / 三层入场结构 / 分布对比 */}
-          <TabsContent value="probability" className="space-y-4">
-            <ProbabilityAnalysis />
-          </TabsContent>
-
-          {/* Morphology：最后 48h 走势形态对比 */}
-          <TabsContent value="morphology" className="space-y-4">
-            <MorphologyCompare />
-          </TabsContent>
-
-          {/* Rhythm：统一交互式热力图（Day×Hour / Daily 14d / Hourly / Today vs Baseline / Timeline） */}
-          <TabsContent value="rhythm" className="space-y-6">
-            <PostActivityHeatmap />
           </TabsContent>
 
           {/* Alerts：策略告警时间轴 */}
@@ -371,7 +373,9 @@ function XMonitorContent() {
           <TabsContent value="strategies" className="space-y-6">
             <StrategyList
               strategies={strategies}
+              trackRecords={trackRecords}
               onToggle={(id, enabled) => updateStrategy(id, { enabled })}
+              onStageChange={(id, stage) => updateStrategy(id, { stage })}
               onAdd={handleAddStrategy}
               onEdit={handleEditStrategy}
               onDelete={deleteStrategy}
@@ -380,9 +384,40 @@ function XMonitorContent() {
             <StrategyNotes />
           </TabsContent>
 
-          {/* Guide：完整操作手册 */}
-          <TabsContent value="guide" className="space-y-4">
-            <StrategyGuide />
+          {/* Research：模型与分析类内容，未经回测验证，不作仓位依据 */}
+          <TabsContent value="research" className="space-y-4">
+            <div className="rounded-lg border border-border bg-muted/30 px-4 py-3 text-sm text-muted-foreground">
+              这里的落点预测、VR、入场结构与操作手册来自模型和原站规则，回测中没有显示出比市场更准，仅供研究参考。
+            </div>
+            <Tabs value={researchView} onValueChange={handleResearchViewChange}>
+              <TabsList className="h-8">
+                {RESEARCH_VIEWS.map((v) => (
+                  <TabsTrigger key={v.value} value={v.value} className="text-xs px-3 h-7">
+                    {v.label}
+                  </TabsTrigger>
+                ))}
+              </TabsList>
+
+              {/* Model：原 Overview（落点预测 / VR / 阶段建仓）+ 策略方案面板 */}
+              <TabsContent value="model" className="mt-4">
+                <div className="grid gap-4 items-start xl:grid-cols-[minmax(0,1fr)_320px]">
+                  <MarketOverview />
+                  <StrategyPlanPanel />
+                </div>
+              </TabsContent>
+              <TabsContent value="probability" className="mt-4 space-y-4">
+                <ProbabilityAnalysis />
+              </TabsContent>
+              <TabsContent value="morphology" className="mt-4 space-y-4">
+                <MorphologyCompare />
+              </TabsContent>
+              <TabsContent value="rhythm" className="mt-4 space-y-6">
+                <PostActivityHeatmap />
+              </TabsContent>
+              <TabsContent value="guide" className="mt-4 space-y-4">
+                <StrategyGuide />
+              </TabsContent>
+            </Tabs>
           </TabsContent>
         </Tabs>
       </div>
@@ -420,5 +455,10 @@ function mapWsAlert(data: Record<string, unknown>): MonitorAlert {
     createdAt: (data.created_at as string) ?? new Date().toISOString(),
     feedbackAt: null,
     pushSent: (data.push_sent as boolean) ?? false,
+    // 影子信号不走 WebSocket，推过来的都是在用策略的提醒
+    shadow: false,
+    side: (data.side as 'yes' | 'no' | null) ?? null,
+    entryPrice: (data.entry_price as number | null) ?? null,
+    outcome: null,
   };
 }

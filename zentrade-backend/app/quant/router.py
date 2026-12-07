@@ -14,8 +14,10 @@ from pydantic import BaseModel, Field
 from app.database import get_db
 from app.quant import clients
 from app.quant.database import (
+    SNAPSHOT_GAP_MINUTES,
     get_hourly_counts,
     get_price_snapshots,
+    get_snapshot_health,
     list_alerts,
     list_morphology_log,
     list_snapshot_slugs,
@@ -67,6 +69,16 @@ async def quant_snapshots(
     try:
         rows = await get_price_snapshots(db, slug, since=since, until=until, limit=limit)
         return {"slug": slug, "count": len(rows), "snapshots": rows}
+    finally:
+        await db.close()
+
+
+@router.get("/snapshots/health")
+async def quant_snapshots_health():
+    """各市场快照连续性：快照数、首末时间、>15 分钟断档数、最大断档、距今秒数。"""
+    db = await get_db()
+    try:
+        return {"gapMinutes": SNAPSHOT_GAP_MINUTES, "markets": await get_snapshot_health(db)}
     finally:
         await db.close()
 

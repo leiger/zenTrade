@@ -1,9 +1,18 @@
+---
+title: Musk Quant 量化分析模块实现总结
+type: journal
+status: frozen
+date: 2026-07-07
+owner: leiger
+read_when: 追溯 Musk Quant 模块 2026-07 首次落地做了什么、页面结构与当时的优化轮次时
+---
+
 # Musk Quant 量化分析模块 — 实现总结
 
 > 日期：2026-07-07
 > 来源：全面学习并移植 https://musk-tweet-quant-rtmv.vercel.app/ （含 `/morphology_compare.html` 子页面）的策略体系，
 > 以 ZenTrade 现有设计风格（Next.js App Router + Shadcn UI + zinc 主题）重新实现。
-> 完整算法逆向规格见 [musk-quant-strategy-spec.md](./musk-quant-strategy-spec.md)（522 行，含原站行号引用）。
+> 完整算法逆向规格见 [musk-quant-strategy-spec.md](../reference/musk-quant-strategy-spec.md)（522 行，含原站行号引用）。
 
 ---
 
@@ -145,7 +154,7 @@ Sidebar › Polymarket › Musk Quant (/musk-quant)
 
 ## 九点五、回测结论（2026-07-07）
 
-完整报告见 [strategy-backtest-2026-07-07.md](./strategy-backtest-2026-07-07.md)。要点：
+完整报告见 [strategy-backtest-2026-07-07.md](./2026-07-07-strategy-backtest.md)。要点：
 沉默→爆发假说成立（2.3× 基线）；扫尾99% 正常工作；结算NO 必须用动态 gap（固定 gap 或死或负期望）；
 VR 主仓策略 T-72h 前全灭、盈利呈彩票型，n=8 样本下未证明正期望，小仓位跑到 ≥20 期再评估。
 

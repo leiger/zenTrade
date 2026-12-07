@@ -5,8 +5,13 @@
       "name": "zentrade-dev",
       "runtimeExecutable": "npm",
       "runtimeArgs": ["run", "dev:web"],
-      "port": 3000,
-      "autoPort": true
+      "port": 5175
+    },
+    {
+      "name": "zentrade-api",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": ["run", "dev:api"],
+      "port": 8000
     },
     {
       "name": "zentrade-prod",

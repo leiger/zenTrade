@@ -1,3 +1,12 @@
+---
+title: Musk Quant 原站算法逆向规格
+type: reference
+status: active
+updated: 2026-07-07
+owner: leiger
+read_when: 实现或核对 Musk Quant 的泊松 / bootstrap / VR / 形态比较等计算口径、需要对照原站 bundle 行号时
+---
+
 # Polymarket「马斯克每周推文数」量化分析工具 — 完整功能规格（逆向自 bundle.pretty.js）
 
 > 逆向来源：`bundle.pretty.js`（14489 行）。行号均指该文件。

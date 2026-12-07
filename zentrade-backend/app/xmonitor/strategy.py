@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
 logger = logging.getLogger("xmonitor.strategy")
+
+# 键里不含区间的策略：同一 (策略实例, 周期) 只有一个节流键
+UNBRACKETED_STRATEGY_TYPES = ("silent_period", "panic_fade")
 
 
 @dataclass
@@ -40,6 +43,22 @@ class AlertCandidate:
     message: str
     trigger_data: dict[str, Any]
     polymarket_url: str = ""
+    # 这条信号对应的方向与当时的可成交买价（¢），结算后据此记输赢；纯信息类提醒为 None
+    side: str | None = None
+    entry_price: float | None = None
+
+
+def build_brackets_snapshot(brackets: list[dict[str, Any]], post_count: int) -> list[dict[str, Any]]:
+    """当前计数所在区间 + 上方相邻两个区间的盘口（bracket / yes_bid / yes_ask）。"""
+    ordered = sorted(brackets, key=lambda b: b.get("lower_bound", 0))
+    for i, b in enumerate(ordered):
+        upper = b.get("upper_bound")
+        if b.get("lower_bound", 0) <= post_count and (upper is None or post_count <= upper):
+            return [
+                {"bracket": x.get("bracket_range"), "yes_bid": x.get("yes_bid"), "yes_ask": x.get("yes_ask")}
+                for x in ordered[i:i + 3]
+            ]
+    return []
 
 
 class StrategyEngine:
@@ -57,7 +76,35 @@ class StrategyEngine:
         for k in keys_to_remove:
             del self._throttles[k]
 
-    def _should_fire(self, key: ThrottleKey, interval_minutes: float | None) -> bool:
+    def seed_throttles(self, rows: list[dict[str, Any]]) -> int:
+        """从历史提醒灌回节流表（重启后不重发）。
+
+        rows: {strategy_instance_id, strategy_type, tracking_id, bracket, last_alert_at, alert_count}，
+        silent_period / panic_fade 的键不含区间，按 (实例, 周期) 归并：取最近时间、条数相加。
+        alert_count ≥ 1 即保住 interval=None「每键只发一次」的语义。
+        """
+        seeded: dict[ThrottleKey, ThrottleState] = {}
+        for r in rows:
+            bracket = None if r.get("strategy_type") in UNBRACKETED_STRATEGY_TYPES else r.get("bracket")
+            key = ThrottleKey(r["strategy_instance_id"], r["tracking_id"], bracket)
+            last_at = r.get("last_alert_at")
+            if isinstance(last_at, str):
+                last_at = datetime.fromisoformat(last_at.replace("Z", "+00:00"))
+            if last_at is not None and last_at.tzinfo is None:
+                last_at = last_at.replace(tzinfo=timezone.utc)
+            state = seeded.setdefault(key, ThrottleState())
+            if last_at is not None and (state.last_alert_at is None or last_at > state.last_alert_at):
+                state.last_alert_at = last_at
+            state.alert_count += int(r.get("alert_count") or 0)
+        for key, state in seeded.items():
+            # 内存里已有更新的状态时不覆盖
+            current = self._throttles.get(key)
+            if current and current.last_alert_at and state.last_alert_at and current.last_alert_at >= state.last_alert_at:
+                continue
+            self._throttles[key] = state
+        return len(seeded)
+
+    def _should_fire(self, key: ThrottleKey, interval_minutes: float | None, now: datetime | None = None) -> bool:
         """Check if enough time has elapsed since last alert for this key."""
         state = self._throttles.get(key)
         if state is None:
@@ -66,12 +113,12 @@ class StrategyEngine:
             return True
         if interval_minutes is None:
             return state.alert_count == 0
-        elapsed = (datetime.now(timezone.utc) - state.last_alert_at).total_seconds()
+        elapsed = ((now or datetime.now(timezone.utc)) - state.last_alert_at).total_seconds()
         return elapsed >= interval_minutes * 60
 
-    def _record_fire(self, key: ThrottleKey):
+    def _record_fire(self, key: ThrottleKey, now: datetime | None = None):
         state = self._throttles.setdefault(key, ThrottleState())
-        state.last_alert_at = datetime.now(timezone.utc)
+        state.last_alert_at = now or datetime.now(timezone.utc)
         state.alert_count += 1
 
     def evaluate(
@@ -84,20 +131,25 @@ class StrategyEngine:
         brackets: list[dict[str, Any]],
         market_url: str = "",
         pace: float = 0.0,
+        now: datetime | None = None,
     ) -> list[AlertCandidate]:
-        """Run all enabled strategies and return alerts that should fire."""
-        now = datetime.now(timezone.utc)
+        """Run all enabled strategies and return alerts that should fire.
+
+        last_post_at 由调用方传账号全局最后一条推（不是本周期内的）；
+        brackets 为空表示行情缺失或过期，依赖价格的策略自然不触发。
+        """
+        now = now or datetime.now(timezone.utc)
         alerts: list[AlertCandidate] = []
 
         for strat in strategies:
-            if not strat.get("enabled"):
+            if not strat.get("enabled") or strat.get("stage") == "retired":
                 continue
             stype = strat["strategy_type"]
             params = strat.get("params", {})
             sid = strat["id"]
 
             if stype == "silent_period":
-                result = self._eval_silent_period(sid, tracking_id, params, now, last_post_at, post_count, remaining_seconds, market_url)
+                result = self._eval_silent_period(sid, tracking_id, params, now, last_post_at, post_count, remaining_seconds, market_url, brackets)
             elif stype == "tail_sweep":
                 result = self._eval_tail_sweep(sid, tracking_id, params, now, post_count, brackets, market_url)
             elif stype == "settlement_no":
@@ -117,6 +169,7 @@ class StrategyEngine:
     def _eval_silent_period(
         self, sid: str, tracking_id: str, params: dict, now: datetime,
         last_post_at: datetime | None, post_count: int, remaining_seconds: float, market_url: str,
+        brackets: list[dict] | None = None,
     ) -> list[AlertCandidate]:
         silence_hours = params.get("silence_hours", 6)
         interval_min = params.get("remind_interval_minutes", 60)
@@ -128,14 +181,15 @@ class StrategyEngine:
         silence_h = silence_secs / 3600
 
         if silence_h < silence_hours:
-            self.reset_all_for_strategy(sid)
+            # 只清本周期的键，别的周期的节流不受影响
+            self.reset_throttle(sid, tracking_id)
             return []
 
         key = ThrottleKey(sid, tracking_id)
-        if not self._should_fire(key, interval_min):
+        if not self._should_fire(key, interval_min, now):
             return []
 
-        self._record_fire(key)
+        self._record_fire(key, now)
         remaining_h = remaining_seconds / 3600
 
         return [AlertCandidate(
@@ -143,11 +197,14 @@ class StrategyEngine:
             strategy_type="silent_period",
             tracking_id=tracking_id,
             bracket=None,
-            message=f"{silence_h:.1f}h no posts — possible burst incoming",
+            # 回测（n=391）：沉默满 6h 之后的发推数与平时无差别，所以只报时长
+            message=f"{silence_h:.1f}h since last post",
             trigger_data={
                 "silence_hours": round(silence_h, 1),
                 "post_count": post_count,
                 "remaining_hours": round(remaining_h, 1),
+                # 仅展示，不构成买入建议
+                "brackets_snapshot": build_brackets_snapshot(brackets or [], post_count),
             },
             polymarket_url=market_url,
         )]
@@ -164,7 +221,12 @@ class StrategyEngine:
         for b in brackets:
             lower = b.get("lower_bound", 0)
             upper = b.get("upper_bound")
-            yes_price = b.get("yes_price", 0)
+            # 可成交买价优先（YES ask），缺失才回退最近成交价
+            yes_ask = b.get("yes_ask")
+            if yes_ask is not None:
+                yes_price, price_source = yes_ask, "ask"
+            else:
+                yes_price, price_source = b.get("yes_price", 0), "last"
 
             if post_count < lower:
                 continue
@@ -174,22 +236,24 @@ class StrategyEngine:
                 continue
 
             key = ThrottleKey(sid, tracking_id, b["bracket_range"])
-            if not self._should_fire(key, None):
+            if not self._should_fire(key, None, now):
                 continue
 
-            self._record_fire(key)
+            self._record_fire(key, now)
             alerts.append(AlertCandidate(
                 strategy_instance_id=sid,
                 strategy_type="tail_sweep",
                 tracking_id=tracking_id,
                 bracket=b["bracket_range"],
-                message=f"Bracket {b['bracket_range']} already passed, Yes @ {yes_price:.1f}%",
+                message=f"Bracket {b['bracket_range']} already passed, Yes {price_source} @ {yes_price:.1f}%",
                 trigger_data={
                     "bracket": b["bracket_range"],
                     "post_count": post_count,
                     "yes_price": yes_price,
+                    "price_source": price_source,
                 },
                 polymarket_url=b.get("polymarket_url", market_url),
+                side="yes", entry_price=yes_price,
             ))
 
         return alerts
@@ -211,9 +275,14 @@ class StrategyEngine:
         if remaining_h > remaining_hours_threshold:
             return []
 
-        # 回测结论（2026-07）：固定 gap 在节奏快的周会触发在够得着的区间上（负期望）；
         # 所需条数 ≥ 当前节奏外推的 pace_multiple 倍才算"够不着"，min_gap 仅作下限兜底。
+        # 回测结论（2026-12，112 期）：线上参数 283/287、+0.12%/笔，与零无差别，胜率下限低于打平线，
+        # 所以这里只报事实（差距、倍数、NO 买入价），不给买入建议。
         expected_remaining = pace * remaining_h / 24
+        # 没有节奏（周期未开始或还没发推）就无从判断「够不着」。线上曾因此在短周期市场开盘前
+        # 对所有下限 ≥ min_gap 的区间报信号：2026-07 起 4969 条提醒里 3622 条发生在周期开始之前。
+        if expected_remaining <= 0:
+            return []
         required_gap = max(min_gap, pace_multiple * expected_remaining)
 
         alerts = []
@@ -230,24 +299,29 @@ class StrategyEngine:
                 continue
 
             key = ThrottleKey(sid, tracking_id, b["bracket_range"])
-            if not self._should_fire(key, interval_min):
+            if not self._should_fire(key, interval_min, now):
                 continue
 
-            self._record_fire(key)
+            self._record_fire(key, now)
+            # 实际倍数 = 差距 ÷ 节奏外推的剩余条数；节奏为 0 时没有意义
+            multiple = round(gap / expected_remaining, 2) if expected_remaining > 0 else None
             alerts.append(AlertCandidate(
                 strategy_instance_id=sid,
                 strategy_type="settlement_no",
                 tracking_id=tracking_id,
                 bracket=b["bracket_range"],
-                message=f"<{remaining_h:.0f}h left, need {gap}+ more — buy No @ {no_price:.1f}%",
+                message=(f"<{remaining_h:.0f}h left, need {gap}+ more"
+                         f"{f' ({multiple:.1f}× pace)' if multiple is not None else ''} — No ask {no_price:.1f}%"),
                 trigger_data={
                     "bracket": b["bracket_range"],
                     "post_count": post_count,
                     "gap": gap,
                     "remaining_hours": round(remaining_h, 1),
                     "no_price": no_price,
+                    "pace_multiple_actual": multiple,
                 },
                 polymarket_url=b.get("polymarket_url", market_url),
+                side="no", entry_price=no_price,
             ))
 
         return alerts
@@ -290,10 +364,10 @@ class StrategyEngine:
             return []
 
         key = ThrottleKey(sid, tracking_id)
-        if not self._should_fire(key, None):
+        if not self._should_fire(key, None, now):
             return []
 
-        self._record_fire(key)
+        self._record_fire(key, now)
         bracket_summary = "; ".join(
             f"{mb['bracket']}: need {mb['gap']}, Yes @ {mb['yes_price']:.1f}%"
             for mb in matched_brackets[:5]
@@ -303,11 +377,14 @@ class StrategyEngine:
             strategy_type="panic_fade",
             tracking_id=tracking_id,
             bracket=matched_brackets[0]["bracket"],
-            message=f"<{remaining_h:.0f}h left, panic Yes detected — buy No | {bracket_summary}",
+            # 112 期回测零信号，没有任何胜率证据，所以只报事实
+            message=f"<{remaining_h:.0f}h left, far brackets still priced | {bracket_summary}",
             trigger_data={
                 "remaining_hours": round(remaining_h, 1),
                 "post_count": post_count,
                 "matched_brackets": matched_brackets,
             },
             polymarket_url=market_url,
+            # 战绩只记第一个匹配区间的 NO（买价按 100 − YES 价估）
+            side="no", entry_price=round(100 - matched_brackets[0]["yes_price"], 2),
         )]

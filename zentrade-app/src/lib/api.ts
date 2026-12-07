@@ -12,8 +12,9 @@ import type {
   PortfolioAsset,
   PortfolioDashboard,
 } from '@/types/portfolio';
+import { API_BASE } from '@/lib/api-base';
 
-const BASE = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8000/api';
+const BASE = API_BASE;
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const url = `${BASE}${path}`;

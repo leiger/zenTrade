@@ -1,0 +1,72 @@
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+
+from app.xmonitor.poller import (
+    MARKET_STALE_SECONDS,
+    brackets_for_strategies,
+    check_count_mismatch,
+    global_last_post_at,
+    is_market_stale,
+    summarize_market_fetch,
+)
+
+NOW = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+
+
+def _market(age_seconds: float | None):
+    m = {"brackets": [{"bracket_range": "20-39"}]}
+    if age_seconds is not None:
+        m["fetched_at"] = (NOW - timedelta(seconds=age_seconds)).isoformat()
+    return m
+
+
+def test_market_staleness():
+    assert not is_market_stale(_market(60), NOW)
+    assert not is_market_stale(_market(MARKET_STALE_SECONDS), NOW)
+    assert is_market_stale(_market(MARKET_STALE_SECONDS + 1), NOW)
+    assert is_market_stale(_market(None), NOW)  # 没有时间戳视为过期
+    assert is_market_stale(None, NOW)
+
+
+def test_brackets_for_strategies_drops_stale():
+    assert brackets_for_strategies(_market(30), NOW) == [{"bracket_range": "20-39"}]
+    assert brackets_for_strategies(_market(3600), NOW) == []
+    assert brackets_for_strategies(None, NOW) == []
+    assert brackets_for_strategies(_market(100), NOW, max_age_seconds=50) == []
+
+
+def test_summarize_market_fetch():
+    assert summarize_market_fetch(0, 0) == ("ok", None)
+    assert summarize_market_fetch(3, 0) == ("ok", None)
+    status, err = summarize_market_fetch(3, 1, "timeout")
+    assert status == "ok" and err.startswith("1/3 markets failed")
+    status, err = summarize_market_fetch(3, 3, "boom")
+    assert status == "error" and "all 3" in err and "boom" in err
+
+
+def test_global_last_post_at():
+    a = NOW - timedelta(hours=3)
+    b = NOW - timedelta(hours=1)
+    fallback = NOW - timedelta(days=1)
+    assert global_last_post_at({"t1": a, "t2": b, "t3": None}, fallback) == b
+    assert global_last_post_at({"t1": None}, fallback) == fallback
+    assert global_last_post_at({}, None) is None
+
+
+def test_check_count_mismatch():
+    assert check_count_mismatch(75, 75) is None
+    assert check_count_mismatch(75, None) is None  # stats 缺失无法比较
+    assert check_count_mismatch(74, 75) == {"api_posts": 74, "stats_total": 75}
+
+
+def test_pace_per_day():
+    from app.xmonitor.poller import pace_per_day
+
+    now = datetime(2026, 12, 7, 17, 0, tzinfo=timezone.utc)
+    assert pace_per_day(150, now - timedelta(days=3), now) == 50.0
+    # 刚开盘按至少 1 小时算，避免除出天文数字
+    assert pace_per_day(2, now - timedelta(minutes=5), now) == 48.0
+    # 未开始 / 不知道开始时间 → 0，settlement_no 据此不评估
+    assert pace_per_day(0, now + timedelta(hours=1), now) == 0.0
+    assert pace_per_day(10, None, now) == 0.0

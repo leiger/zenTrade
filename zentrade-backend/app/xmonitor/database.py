@@ -18,7 +18,8 @@ CREATE TABLE IF NOT EXISTS xmonitor_strategy_instances (
     enabled        INTEGER NOT NULL DEFAULT 1,
     params         TEXT NOT NULL DEFAULT '{}',
     created_at     TEXT NOT NULL,
-    updated_at     TEXT NOT NULL
+    updated_at     TEXT NOT NULL,
+    stage          TEXT NOT NULL DEFAULT 'live'
 );
 
 CREATE TABLE IF NOT EXISTS xmonitor_trackings (
@@ -44,7 +45,13 @@ CREATE TABLE IF NOT EXISTS xmonitor_alerts (
     feedback_note          TEXT,
     created_at             TEXT NOT NULL,
     feedback_at            TEXT,
-    push_sent              INTEGER NOT NULL DEFAULT 0
+    push_sent              INTEGER NOT NULL DEFAULT 0,
+    shadow                 INTEGER NOT NULL DEFAULT 0,
+    side                   TEXT,
+    entry_price            REAL,
+    outcome                TEXT,
+    final_count            INTEGER,
+    settled_at             TEXT
 );
 
 CREATE TABLE IF NOT EXISTS xmonitor_push_subscriptions (
@@ -80,7 +87,9 @@ CREATE TABLE IF NOT EXISTS xmonitor_historical_posts (
     created_at     TEXT NOT NULL,
     imported_at    TEXT NOT NULL,
     metrics        TEXT,
-    raw_data       TEXT NOT NULL
+    raw_data       TEXT NOT NULL,
+    last_seen_at   TEXT,
+    missing_since  TEXT
 );
 
 CREATE TABLE IF NOT EXISTS xmonitor_trade_tags (
@@ -107,14 +116,31 @@ CREATE TABLE IF NOT EXISTS xmonitor_trade_record_tags (
 );
 """
 
-SEED_STRATEGIES = """
-INSERT OR IGNORE INTO xmonitor_strategy_instances (id, strategy_type, name, enabled, params, created_at, updated_at)
-VALUES
-    ('default-silent-6h',  'silent_period',  '沉默6h提醒',      1, '{"silence_hours":6,"remind_interval_minutes":60}',                       '{now}', '{now}'),
-    ('default-tail-99',    'tail_sweep',     '扫尾99%',         1, '{"min_yes_price":99}',                                                    '{now}', '{now}'),
-    ('default-settle-12h', 'settlement_no',  '结算NO 动态gap',   1, '{"remaining_hours":72,"min_gap":40,"pace_multiple":2.5,"max_no_price":99.5,"remind_interval_minutes":120}', '{now}', '{now}'),
-    ('default-panic-2h',   'panic_fade',     '恐慌盘2h/50gap',  1, '{"remaining_hours":2,"min_gap":50,"min_yes_price":5}',                    '{now}', '{now}');
+# 一次性迁移的执行记录：迁移只跑一次，之后用户的手动改动不会被再次覆盖
+MIGRATIONS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS xmonitor_migrations (
+    id         TEXT PRIMARY KEY,
+    applied_at TEXT NOT NULL
+);
 """
+
+SETTLEMENT_NO_DEFAULT_PARAMS = {
+    "remaining_hours": 72, "min_gap": 40, "pace_multiple": 2.5,
+    "max_no_price": 99.5, "remind_interval_minutes": 120,
+}
+
+SEED_STRATEGIES = """
+INSERT OR IGNORE INTO xmonitor_strategy_instances (id, strategy_type, name, enabled, params, created_at, updated_at, stage)
+VALUES
+    ('default-silent-6h',  'silent_period',  '沉默6h提醒',      1, '{"silence_hours":6,"remind_interval_minutes":60}',                       '{now}', '{now}', 'live'),
+    ('default-tail-99',    'tail_sweep',     '扫尾99%',         1, '{"min_yes_price":99}',                                                    '{now}', '{now}', 'shadow'),
+    ('default-settle-12h', 'settlement_no',  '结算NO 动态gap',   1, '{"remaining_hours":72,"min_gap":40,"pace_multiple":2.5,"max_no_price":99.5,"remind_interval_minutes":120}', '{now}', '{now}', 'shadow'),
+    ('default-panic-2h',   'panic_fade',     '恐慌盘2h/50gap',  1, '{"remaining_hours":2,"min_gap":50,"min_yes_price":5}',                    '{now}', '{now}', 'shadow');
+"""
+
+# 策略状态：live 推送；shadow 照常算信号并落库、不推送；retired 不评估。
+# 规则与各策略的晋级 / 退役条件见 docs/reference/strategy-registry.md
+STRATEGY_STAGES = ("live", "shadow", "retired")
 
 
 def _now_iso() -> str:
@@ -137,11 +163,24 @@ async def _migrate_xmonitor_trade_records(db: aiosqlite.Connection) -> None:
         )
 
 
+async def _migrate_historical_posts(db: aiosqlite.Connection) -> None:
+    """对账列：last_seen_at（最近一次被接口返回）、missing_since（本该返回却没返回的起始时间）。"""
+    rows = await fetchall(db, "PRAGMA table_info(xmonitor_historical_posts)")
+    if not rows:
+        return
+    col_names = {str(r["name"]) for r in rows}
+    for col in ("last_seen_at", "missing_since"):
+        if col not in col_names:
+            await db.execute(f"ALTER TABLE xmonitor_historical_posts ADD COLUMN {col} TEXT")
+
+
 async def _migrate_settlement_no_defaults(db: aiosqlite.Connection) -> None:
     """结算NO 参数演进（只迁移仍保持默认值的实例，用户改过不动）：
     12h/100gap → 从不触发（结算前 12h 必输区间 NO ≥99.9¢）；
     72h/60gap（2026-07-07 上午的过渡版）→ 回测负期望（节奏快的周 gap60 够得着）；
-    最终：gap ≥ max(min_gap, pace_multiple × 节奏外推剩余量)，回测 28 笔全胜 +1.77%/笔。"""
+    现行：gap ≥ max(min_gap, pace_multiple × 节奏外推剩余量)。它比固定 gap 亏得少，
+    但 112 期回测与零无差别（线上参数 283/287、+0.12%/笔，胜率下限低于打平线），见
+    docs/journal/2026-12-06-backtest-eval-rerun.md；默认实例因此关闭（见下一个迁移）。"""
     new_params = ('{"remaining_hours":72,"min_gap":40,"pace_multiple":2.5,'
                   '"max_no_price":99.5,"remind_interval_minutes":120}')
     for old_params in (
@@ -155,14 +194,87 @@ async def _migrate_settlement_no_defaults(db: aiosqlite.Connection) -> None:
         )
 
 
+async def _migrate_disable_settlement_no(db: aiosqlite.Connection) -> None:
+    """一次性关闭仍是默认参数的结算NO 默认实例（没有正期望的证据，见 docs/archive/settlement-no-retire.md）。
+
+    用户改过参数的实例不动；靠 xmonitor_migrations 保证只跑一次，之后手动打开不会再被关掉。"""
+    mid = "2026-12-06-disable-settlement-no"
+    if await fetchall(db, "SELECT 1 FROM xmonitor_migrations WHERE id = ?", (mid,)):
+        return
+    rows = await fetchall(
+        db, "SELECT params FROM xmonitor_strategy_instances WHERE id = 'default-settle-12h' AND enabled = 1")
+    if rows:
+        try:
+            is_default = json.loads(rows[0]["params"]) == SETTLEMENT_NO_DEFAULT_PARAMS
+        except (TypeError, ValueError):
+            is_default = False
+        if is_default:
+            await db.execute(
+                "UPDATE xmonitor_strategy_instances SET enabled = 0, updated_at = ? WHERE id = 'default-settle-12h'",
+                (_now_iso(),),
+            )
+    await db.execute("INSERT INTO xmonitor_migrations (id, applied_at) VALUES (?, ?)", (mid, _now_iso()))
+
+
+async def _migrate_stage_and_outcome_columns(db: aiosqlite.Connection) -> None:
+    """老库补列：策略实例的 stage；提醒的影子标记、方向、入场价与结算结果。幂等。"""
+    rows = await fetchall(db, "PRAGMA table_info(xmonitor_strategy_instances)")
+    if rows and "stage" not in {str(r["name"]) for r in rows}:
+        await db.execute("ALTER TABLE xmonitor_strategy_instances ADD COLUMN stage TEXT NOT NULL DEFAULT 'live'")
+    rows = await fetchall(db, "PRAGMA table_info(xmonitor_alerts)")
+    if rows:
+        col_names = {str(r["name"]) for r in rows}
+        for col, decl in (("shadow", "INTEGER NOT NULL DEFAULT 0"), ("side", "TEXT"), ("entry_price", "REAL"),
+                          ("outcome", "TEXT"), ("final_count", "INTEGER"), ("settled_at", "TEXT")):
+            if col not in col_names:
+                await db.execute(f"ALTER TABLE xmonitor_alerts ADD COLUMN {col} {decl}")
+
+
+async def _migrate_default_stages(db: aiosqlite.Connection) -> None:
+    """一次性把没有正期望证据的默认实例转成影子（不推送，只记战绩）。
+
+    只动参数仍是默认值的实例，用户改过参数的不动。结算NO 顺带打开——影子不推送，打开只是让它开始记录。
+    靠 xmonitor_migrations 保证只跑一次，之后用户手动改的状态不会被覆盖。"""
+    mid = "2026-12-06-default-stages"
+    if await fetchall(db, "SELECT 1 FROM xmonitor_migrations WHERE id = ?", (mid,)):
+        return
+    now = _now_iso()
+    defaults = {
+        "default-tail-99": {"min_yes_price": 99},
+        "default-panic-2h": {"remaining_hours": 2, "min_gap": 50, "min_yes_price": 5},
+        "default-settle-12h": SETTLEMENT_NO_DEFAULT_PARAMS,
+    }
+    for sid, default_params in defaults.items():
+        rows = await fetchall(db, "SELECT params FROM xmonitor_strategy_instances WHERE id = ?", (sid,))
+        if not rows:
+            continue
+        try:
+            is_default = json.loads(rows[0]["params"]) == default_params
+        except (TypeError, ValueError):
+            is_default = False
+        if not is_default:
+            continue
+        await db.execute(
+            "UPDATE xmonitor_strategy_instances SET stage = 'shadow', updated_at = ? WHERE id = ?", (now, sid))
+        if sid == "default-settle-12h":
+            await db.execute("UPDATE xmonitor_strategy_instances SET enabled = 1 WHERE id = ?", (sid,))
+    await db.execute("INSERT INTO xmonitor_migrations (id, applied_at) VALUES (?, ?)", (mid, now))
+
+
 async def init_xmonitor_db():
     db = await get_db()
     try:
         await db.executescript(XMONITOR_SCHEMA)
+        await db.executescript(MIGRATIONS_SCHEMA)
+        # 补列要在种子之前：种子语句写了 stage 列
+        await _migrate_stage_and_outcome_columns(db)
         seed = SEED_STRATEGIES.replace("{now}", _now_iso())
         await db.executescript(seed)
         await _migrate_xmonitor_trade_records(db)
+        await _migrate_historical_posts(db)
         await _migrate_settlement_no_defaults(db)
+        await _migrate_disable_settlement_no(db)
+        await _migrate_default_stages(db)
         await db.commit()
     finally:
         await db.close()
@@ -187,18 +299,20 @@ async def get_strategy(db: aiosqlite.Connection, sid: str) -> dict | None:
     return _row_to_strategy(rows[0]) if rows else None
 
 
-async def create_strategy(db: aiosqlite.Connection, strategy_type: str, name: str, enabled: bool, params: dict) -> dict:
+async def create_strategy(db: aiosqlite.Connection, strategy_type: str, name: str, enabled: bool, params: dict,
+                          stage: str = "shadow") -> dict:
     sid = str(uuid.uuid4())
     now = _now_iso()
     await db.execute(
-        "INSERT INTO xmonitor_strategy_instances (id, strategy_type, name, enabled, params, created_at, updated_at) VALUES (?,?,?,?,?,?,?)",
-        (sid, strategy_type, name, 1 if enabled else 0, json.dumps(params), now, now),
+        "INSERT INTO xmonitor_strategy_instances (id, strategy_type, name, enabled, params, created_at, updated_at, stage) VALUES (?,?,?,?,?,?,?,?)",
+        (sid, strategy_type, name, 1 if enabled else 0, json.dumps(params), now, now, stage),
     )
     await db.commit()
-    return {"id": sid, "strategy_type": strategy_type, "name": name, "enabled": enabled, "params": params, "created_at": now, "updated_at": now}
+    return {"id": sid, "strategy_type": strategy_type, "name": name, "enabled": enabled, "params": params, "created_at": now, "updated_at": now, "stage": stage}
 
 
-async def update_strategy(db: aiosqlite.Connection, sid: str, name: str | None, enabled: bool | None, params: dict | None) -> dict | None:
+async def update_strategy(db: aiosqlite.Connection, sid: str, name: str | None, enabled: bool | None, params: dict | None,
+                          stage: str | None = None) -> dict | None:
     existing = await get_strategy(db, sid)
     if not existing:
         return None
@@ -212,6 +326,9 @@ async def update_strategy(db: aiosqlite.Connection, sid: str, name: str | None, 
     if params is not None:
         sets.append("params = ?")
         vals.append(json.dumps(params))
+    if stage is not None:
+        sets.append("stage = ?")
+        vals.append(stage)
     if not sets:
         return existing
     now = _now_iso()
@@ -241,6 +358,7 @@ def _row_to_strategy(r: aiosqlite.Row) -> dict:
         "params": json.loads(r["params"]) if r["params"] else {},
         "created_at": r["created_at"],
         "updated_at": r["updated_at"],
+        "stage": r["stage"],
     }
 
 
@@ -305,25 +423,109 @@ async def create_alert(
     bracket: str | None = None,
     polymarket_url: str = "",
     push_sent: bool = False,
+    shadow: bool = False,
+    side: str | None = None,
+    entry_price: float | None = None,
 ) -> dict:
     aid = str(uuid.uuid4())
     now = _now_iso()
     await db.execute(
         """INSERT INTO xmonitor_alerts
-        (id, strategy_instance_id, strategy_type, tracking_id, bracket, trigger_data, message, polymarket_url, created_at, push_sent)
-        VALUES (?,?,?,?,?,?,?,?,?,?)""",
-        (aid, strategy_instance_id, strategy_type, tracking_id, bracket, json.dumps(trigger_data), message, polymarket_url, now, 1 if push_sent else 0),
+        (id, strategy_instance_id, strategy_type, tracking_id, bracket, trigger_data, message, polymarket_url, created_at, push_sent,
+         shadow, side, entry_price)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+        (aid, strategy_instance_id, strategy_type, tracking_id, bracket, json.dumps(trigger_data), message, polymarket_url, now,
+         1 if push_sent else 0, 1 if shadow else 0, side, entry_price),
     )
     await db.commit()
-    return {"id": aid, "strategy_instance_id": strategy_instance_id, "strategy_type": strategy_type, "tracking_id": tracking_id, "bracket": bracket, "trigger_data": trigger_data, "message": message, "polymarket_url": polymarket_url, "feedback": None, "feedback_note": None, "created_at": now, "feedback_at": None, "push_sent": push_sent}
+    return {"id": aid, "strategy_instance_id": strategy_instance_id, "strategy_type": strategy_type, "tracking_id": tracking_id, "bracket": bracket, "trigger_data": trigger_data, "message": message, "polymarket_url": polymarket_url, "feedback": None, "feedback_note": None, "created_at": now, "feedback_at": None, "push_sent": push_sent,
+            "shadow": shadow, "side": side, "entry_price": entry_price, "outcome": None, "final_count": None, "settled_at": None}
 
 
-async def list_alerts(db: aiosqlite.Connection, strategy_type: str | None = None, limit: int = 50, offset: int = 0) -> list[dict]:
+async def list_unsettled_trackings(db: aiosqlite.Connection) -> list[dict]:
+    """还有未结算信号（带方向、无结果）的周期及其结束时间。"""
+    rows = await fetchall(
+        db,
+        """SELECT a.tracking_id AS tracking_id, t.end_date AS end_date
+        FROM xmonitor_alerts a JOIN xmonitor_trackings t ON t.id = a.tracking_id
+        WHERE a.side IS NOT NULL AND a.outcome IS NULL
+        GROUP BY a.tracking_id""",
+    )
+    return [{"tracking_id": r["tracking_id"], "end_date": r["end_date"]} for r in rows]
+
+
+async def settle_tracking_alerts(db: aiosqlite.Connection, tracking_id: str, final_count: int) -> int:
+    """用最终条数给该周期所有未结算信号记输赢，返回记了几条。"""
+    from app.xmonitor.track_record import settle_outcome
+
+    rows = await fetchall(
+        db,
+        "SELECT id, bracket, side FROM xmonitor_alerts WHERE tracking_id = ? AND side IS NOT NULL AND outcome IS NULL",
+        (tracking_id,),
+    )
+    now = _now_iso()
+    n = 0
+    for r in rows:
+        outcome = settle_outcome(r["bracket"], r["side"], final_count)
+        if outcome is None:
+            continue
+        await db.execute(
+            "UPDATE xmonitor_alerts SET outcome = ?, final_count = ?, settled_at = ? WHERE id = ?",
+            (outcome, final_count, now, r["id"]),
+        )
+        n += 1
+    await db.commit()
+    return n
+
+
+async def get_track_record(db: aiosqlite.Connection) -> list[dict]:
+    """每个策略实例的信号战绩（在用与影子都算）。"""
+    from app.xmonitor.track_record import summarize_track_record
+
+    rows = await fetchall(
+        db,
+        """SELECT strategy_instance_id, tracking_id, bracket, side, entry_price, outcome, created_at
+        FROM xmonitor_alerts WHERE side IS NOT NULL""",
+    )
+    return summarize_track_record([dict(r) for r in rows])
+
+
+async def get_alert_throttle_rows(db: aiosqlite.Connection) -> list[dict]:
+    """每个 (策略实例, 周期, 区间) 最近一条提醒的时间与条数，重启后灌回节流表用。"""
+    rows = await fetchall(
+        db,
+        """SELECT strategy_instance_id, strategy_type, tracking_id, bracket,
+                  MAX(created_at) AS last_alert_at, COUNT(*) AS alert_count
+        FROM xmonitor_alerts
+        GROUP BY strategy_instance_id, strategy_type, tracking_id, bracket""",
+    )
+    return [
+        {
+            "strategy_instance_id": r["strategy_instance_id"],
+            "strategy_type": r["strategy_type"],
+            "tracking_id": r["tracking_id"],
+            "bracket": r["bracket"],
+            "last_alert_at": r["last_alert_at"],
+            "alert_count": r["alert_count"],
+        }
+        for r in rows
+    ]
+
+
+async def list_alerts(db: aiosqlite.Connection, strategy_type: str | None = None, limit: int = 50, offset: int = 0,
+                      shadow: bool | None = False) -> list[dict]:
+    """shadow=False 只要推送过的提醒（默认），True 只要影子信号，None 全部。"""
     sql = "SELECT * FROM xmonitor_alerts"
     params: list = []
+    conds: list[str] = []
     if strategy_type:
-        sql += " WHERE strategy_type = ?"
+        conds.append("strategy_type = ?")
         params.append(strategy_type)
+    if shadow is not None:
+        conds.append("shadow = ?")
+        params.append(1 if shadow else 0)
+    if conds:
+        sql += " WHERE " + " AND ".join(conds)
     sql += " ORDER BY created_at DESC LIMIT ? OFFSET ?"
     params.extend([limit, offset])
     rows = await fetchall(db, sql, tuple(params))
@@ -359,6 +561,12 @@ def _row_to_alert(r: aiosqlite.Row) -> dict:
         "created_at": r["created_at"],
         "feedback_at": r["feedback_at"],
         "push_sent": bool(r["push_sent"]),
+        "shadow": bool(r["shadow"]),
+        "side": r["side"],
+        "entry_price": r["entry_price"],
+        "outcome": r["outcome"],
+        "final_count": r["final_count"],
+        "settled_at": r["settled_at"],
     }
 
 
@@ -422,6 +630,48 @@ async def save_historical_posts(db: aiosqlite.Connection, posts: list[dict]) -> 
     return count
 
 
+async def get_latest_historical_post_at(db: aiosqlite.Connection) -> datetime | None:
+    """库里最新一条推的时间（沉默时长的兜底来源）。"""
+    rows = await fetchall(db, "SELECT MAX(created_at) AS latest FROM xmonitor_historical_posts")
+    latest = rows[0]["latest"] if rows else None
+    if not latest:
+        return None
+    dt = datetime.fromisoformat(str(latest).replace("Z", "+00:00"))
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+async def reconcile_posts_window(
+    db: aiosqlite.Connection,
+    start_date: str,
+    end_date: str,
+    seen_ids: list[str],
+    mark_missing: bool,
+    now: str | None = None,
+) -> int:
+    """推文对账：本轮返回的推刷新 last_seen_at 并清空 missing_since；
+    mark_missing 时，窗口内库里有但本轮没返回的推记 missing_since（已记过的不改时间）。
+    返回本轮新标记缺失的条数。"""
+    now = now or _now_iso()
+    # 用 json_each 传 id 列表，避开 SQLite 绑定变量个数上限
+    ids_json = json.dumps(seen_ids)
+    await db.execute(
+        "UPDATE xmonitor_historical_posts SET last_seen_at = ?, missing_since = NULL "
+        "WHERE id IN (SELECT value FROM json_each(?))",
+        (now, ids_json),
+    )
+    marked = 0
+    if mark_missing:
+        cur = await db.execute(
+            "UPDATE xmonitor_historical_posts SET missing_since = ? "
+            "WHERE created_at >= ? AND created_at <= ? AND missing_since IS NULL "
+            "AND id NOT IN (SELECT value FROM json_each(?))",
+            (now, start_date, end_date, ids_json),
+        )
+        marked = cur.rowcount or 0
+    await db.commit()
+    return marked
+
+
 async def get_historical_posts(
     db: aiosqlite.Connection,
     limit: int = 50,
@@ -460,6 +710,8 @@ async def get_historical_posts(
             "importedAt": r["imported_at"],
             "metrics": json.loads(r["metrics"]) if r["metrics"] else None,
             "rawData": json.loads(r["raw_data"]) if r["raw_data"] else None,
+            "lastSeenAt": r["last_seen_at"],
+            "missingSince": r["missing_since"],
         } for r in rows
     ]
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
-import time
+from datetime import datetime, timezone
 from typing import Any
 
 import httpx
@@ -42,7 +42,13 @@ async def xtracker_get_user(handle: str = "elonmusk") -> dict[str, Any]:
 
 
 async def xtracker_get_posts(handle: str = "elonmusk", start_date: str | None = None, end_date: str | None = None) -> list[dict[str, Any]]:
-    """Fetch posts for a user within an optional date range."""
+    """Fetch posts for a user within an optional date range.
+
+    实测（2026-12-06）：带 startDate/endDate 时接口不分页、无条数上限——
+    3 个月区间一次返回 3852 条；11 月周期 1256 条、10 月 1504 条，均与
+    /trackings/{id}?includeStats=true 的 stats.total 完全相等（同一计数口径），
+    platform=X 与否结果相同。故不补分页，len(data) 应严格等于 stats.total。
+    """
     params: dict[str, str] = {"platform": "X"}
     if start_date:
         params["startDate"] = start_date
@@ -169,6 +175,7 @@ async def fetch_market_for_tracking(tracking: dict[str, Any]) -> dict[str, Any] 
     return {
         "title": event.get("title", ""),
         "slug": slug,
+        "fetched_at": datetime.now(timezone.utc).isoformat(),
         "start_date": event.get("startDate"),
         "end_date": event.get("endDate"),
         "polymarket_url": f"https://polymarket.com/event/{slug}",

@@ -1,11 +1,19 @@
 import { create } from 'zustand';
-import type { MonitorAlert, MonitorStatus, StrategyInstance, StrategyType } from '@/types/xmonitor';
+import type {
+  MonitorAlert,
+  MonitorStatus,
+  StrategyInstance,
+  StrategyStage,
+  StrategyTrackRecord,
+  StrategyType,
+} from '@/types/xmonitor';
 import * as api from './xmonitor-api';
 
 interface XMonitorStore {
   status: MonitorStatus | null;
   alerts: MonitorAlert[];
   strategies: StrategyInstance[];
+  trackRecords: StrategyTrackRecord[];
   loading: boolean;
   refreshing: boolean;
   alertFilter: StrategyType | null;
@@ -20,7 +28,10 @@ interface XMonitorStore {
   fetchStrategies: () => Promise<void>;
   submitFeedback: (alertId: string, feedback: 'yes' | 'no', note?: string) => Promise<void>;
   createStrategy: (type: StrategyType, name: string, params: Record<string, unknown>) => Promise<void>;
-  updateStrategy: (id: string, updates: { name?: string; enabled?: boolean; params?: Record<string, unknown> }) => Promise<void>;
+  updateStrategy: (
+    id: string,
+    updates: { name?: string; enabled?: boolean; params?: Record<string, unknown>; stage?: StrategyStage },
+  ) => Promise<void>;
   deleteStrategy: (id: string) => Promise<void>;
   setAlertFilter: (filter: StrategyType | null) => void;
   setHighlightAlertId: (id: string | null) => void;
@@ -32,6 +43,7 @@ export const useXMonitorStore = create<XMonitorStore>((set, get) => ({
   status: null,
   alerts: [],
   strategies: [],
+  trackRecords: [],
   loading: true,
   refreshing: false,
   alertFilter: null,
@@ -90,8 +102,9 @@ export const useXMonitorStore = create<XMonitorStore>((set, get) => ({
 
   fetchStrategies: async () => {
     try {
-      const strategies = await api.fetchStrategies();
-      set({ strategies });
+      // 战绩和实例一起取，卡片上要同时显示
+      const [strategies, trackRecords] = await Promise.all([api.fetchStrategies(), api.fetchTrackRecords()]);
+      set({ strategies, trackRecords });
     } catch (e) {
       console.error('[XMonitor] Failed to fetch strategies:', e);
     }

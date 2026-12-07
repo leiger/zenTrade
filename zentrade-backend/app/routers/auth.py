@@ -33,6 +33,12 @@ def _require_jwt_secret() -> None:
         )
 
 
+def _require_registration_enabled() -> None:
+    """注册默认关闭：只有显式设置 AUTH_ALLOW_REGISTRATION=1 才开放，否则任何人都能自助拿到有效 token。"""
+    if os.getenv("AUTH_ALLOW_REGISTRATION", "").strip().lower() not in ("1", "true", "yes"):
+        raise HTTPException(status_code=403, detail="Registration is disabled")
+
+
 def _issue_token(username: str) -> str:
     now = datetime.now(timezone.utc)
     exp = now + timedelta(days=_JWT_EXPIRES_DAYS)
@@ -70,6 +76,7 @@ def _validate_password(password: str) -> None:
 
 @router.post("/register", response_model=AuthRegisterResponse)
 async def register(body: AuthRegisterRequest) -> AuthRegisterResponse:
+    _require_registration_enabled()
     _require_jwt_secret()
 
     username = _validate_username(body.username)

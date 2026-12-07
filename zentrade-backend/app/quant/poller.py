@@ -25,6 +25,7 @@ from app.xmonitor.database import list_push_subscriptions
 logger = logging.getLogger("quant.poller")
 
 SNAPSHOT_INTERVAL = 300  # 5 分钟一次价格快照 + 预警评估
+BOOKS_TIMEOUT = 60  # 订单簿拉取总时限，远小于快照间隔
 
 
 class QuantPoller:
@@ -80,18 +81,29 @@ class QuantPoller:
 
         now = datetime.now(timezone.utc)
         ts = now.isoformat()
+        parsed = [(e.get("slug", ""), clients.parse_event_buckets(e)) for e in events]
+        parsed = [(slug, buckets) for slug, buckets in parsed if slug and buckets]
+
+        # 挂单量：拉取失败或超时只让对应列留空，不影响价格快照落库
+        token_ids = [b["clob_token_id"] for _, buckets in parsed for b in buckets if b.get("clob_token_id")]
+        books: dict[str, dict[str, Any]] = {}
+        if token_ids:
+            try:
+                books = await asyncio.wait_for(clients.fetch_order_books(token_ids), timeout=BOOKS_TIMEOUT)
+            except Exception as e:
+                logger.warning("Order book fetch failed, sizes left empty: %r", e)
+        for _, buckets in parsed:
+            for b in buckets:
+                b.update(clients.summarize_book(books.get(b.get("clob_token_id") or "")))
+
         db = await get_db()
         try:
             total = 0
-            for e in events:
-                slug = e.get("slug", "")
-                if not slug:
-                    continue
-                buckets = clients.parse_event_buckets(e)
-                if buckets:
-                    total += await save_price_snapshot(db, ts, slug, buckets)
+            for slug, buckets in parsed:
+                total += await save_price_snapshot(db, ts, slug, buckets)
             self.last_snapshot_at = now
-            logger.info("Quant snapshot saved: %d events, %d bucket rows", len(events), total)
+            logger.info("Quant snapshot saved: %d events, %d bucket rows, %d/%d books",
+                        len(events), total, len(books), len(token_ids))
         finally:
             await db.close()
 

@@ -52,3 +52,6 @@ deploy/nginx.conf
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+
+# backtest output
+scripts/out/

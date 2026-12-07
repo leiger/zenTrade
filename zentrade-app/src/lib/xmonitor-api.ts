@@ -4,34 +4,16 @@ import type {
   MonitorStatus,
   StrategyInstance,
   StrategyNote,
+  StrategyStage,
+  StrategyTrackRecord,
   StrategyType,
   TrackingPeriod,
   TradeTag,
   TradeRecord,
 } from '@/types/xmonitor';
+import { API_BASE } from '@/lib/api-base';
 
-const DEFAULT_API_BASE = 'http://127.0.0.1:8000/api';
-
-/**
- * Dev fix: browser may resolve `localhost` to IPv6 (::1) while uvicorn binds 127.0.0.1 → fetch fails.
- * Relative bases (e.g. /api) are unchanged for reverse-proxy / Docker browser setups.
- */
-export function normalizeBrowserApiBase(raw: string): string {
-  const b = raw.trim().replace(/\/$/, '');
-  if (!b) return DEFAULT_API_BASE;
-  if (!/^https?:\/\//i.test(b)) return b;
-  try {
-    const u = new URL(b);
-    if (u.hostname === 'localhost' || u.hostname === '::1') {
-      u.hostname = '127.0.0.1';
-    }
-    return u.toString().replace(/\/$/, '');
-  } catch {
-    return b;
-  }
-}
-
-const BASE = normalizeBrowserApiBase(process.env.NEXT_PUBLIC_API_URL || DEFAULT_API_BASE);
+const BASE = API_BASE;
 
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const url = `${BASE}${path}`;
@@ -45,7 +27,7 @@ async function req<T>(path: string, init?: RequestInit): Promise<T> {
     const hint =
       e instanceof Error ? e.message : String(e);
     throw new Error(
-      `Cannot reach API (${hint}). Is FastAPI running? Tried: ${url}. Set NEXT_PUBLIC_API_URL if needed.`,
+      `Cannot reach API (${hint}). Is FastAPI running? Tried: ${url}.`,
     );
   }
   if (!res.ok) {
@@ -112,6 +94,24 @@ function mapStrategy(s: Record<string, unknown>): StrategyInstance {
     params: (s.params as Record<string, number | string | boolean>) ?? {},
     createdAt: s.created_at as string,
     updatedAt: s.updated_at as string,
+    stage: (s.stage as StrategyStage) ?? 'live',
+  };
+}
+
+function mapTrackRecord(r: Record<string, unknown>): StrategyTrackRecord {
+  return {
+    strategyInstanceId: r.strategy_instance_id as string,
+    signals: r.signals as number,
+    pending: r.pending as number,
+    settled: r.settled as number,
+    wins: r.wins as number,
+    winRate: (r.win_rate as number | null) ?? null,
+    winRateLower: (r.win_rate_lower as number | null) ?? null,
+    breakevenWinRate: (r.breakeven_win_rate as number | null) ?? null,
+    avgEntryPrice: (r.avg_entry_price as number | null) ?? null,
+    avgReturn: (r.avg_return as number | null) ?? null,
+    periods: r.periods as number,
+    lossPeriods: r.loss_periods as number,
   };
 }
 
@@ -130,6 +130,10 @@ function mapAlert(a: Record<string, unknown>): MonitorAlert {
     createdAt: a.created_at as string,
     feedbackAt: (a.feedback_at as string | null) ?? null,
     pushSent: (a.push_sent as boolean) ?? false,
+    shadow: (a.shadow as boolean) ?? false,
+    side: (a.side as 'yes' | 'no' | null) ?? null,
+    entryPrice: (a.entry_price as number | null) ?? null,
+    outcome: (a.outcome as 'win' | 'loss' | null) ?? null,
   };
 }
 
@@ -190,13 +194,18 @@ export async function createStrategy(
 
 export async function updateStrategy(
   id: string,
-  updates: { name?: string; enabled?: boolean; params?: Record<string, unknown> }
+  updates: { name?: string; enabled?: boolean; params?: Record<string, unknown>; stage?: StrategyStage }
 ): Promise<StrategyInstance> {
   const raw = await req<Record<string, unknown>>(`/xmonitor/strategies/${id}`, {
     method: 'PUT',
     body: JSON.stringify(updates),
   });
   return mapStrategy(raw);
+}
+
+export async function fetchTrackRecords(): Promise<StrategyTrackRecord[]> {
+  const raw = await req<Record<string, unknown>[]>('/xmonitor/strategies/track-record');
+  return raw.map(mapTrackRecord);
 }
 
 export async function deleteStrategy(id: string): Promise<void> {

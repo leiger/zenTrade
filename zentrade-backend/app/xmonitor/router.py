@@ -19,6 +19,7 @@ from app.xmonitor.models import (
     StrategyInstance,
     StrategyInstanceCreate,
     StrategyInstanceUpdate,
+    StrategyTrackRecord,
     TradeTag,
     TradeTagCreate,
     TradeTagUpdate,
@@ -98,11 +99,20 @@ async def list_strategies():
         await db.close()
 
 
+@router.get("/strategies/track-record", response_model=list[StrategyTrackRecord])
+async def get_track_record():
+    db = await get_db()
+    try:
+        return await xdb.get_track_record(db)
+    finally:
+        await db.close()
+
+
 @router.post("/strategies", response_model=StrategyInstance, status_code=201)
 async def create_strategy(body: StrategyInstanceCreate):
     db = await get_db()
     try:
-        return await xdb.create_strategy(db, body.strategy_type, body.name, body.enabled, body.params)
+        return await xdb.create_strategy(db, body.strategy_type, body.name, body.enabled, body.params, body.stage)
     finally:
         await db.close()
 
@@ -111,10 +121,10 @@ async def create_strategy(body: StrategyInstanceCreate):
 async def update_strategy(strategy_id: str, body: StrategyInstanceUpdate):
     db = await get_db()
     try:
-        result = await xdb.update_strategy(db, strategy_id, body.name, body.enabled, body.params)
+        result = await xdb.update_strategy(db, strategy_id, body.name, body.enabled, body.params, body.stage)
         if not result:
             raise HTTPException(404, "Strategy not found")
-        if body.enabled is False:
+        if body.enabled is False or body.stage == "retired":
             poller.engine.reset_all_for_strategy(strategy_id)
         return result
     finally:
@@ -279,10 +289,11 @@ async def get_alerts(
     strategy_type: Optional[str] = Query(None),
     limit: int = Query(50, le=200),
     offset: int = Query(0, ge=0),
+    shadow: bool = Query(False, description="true 只返回影子信号，false 只返回推送过的提醒"),
 ):
     db = await get_db()
     try:
-        return await xdb.list_alerts(db, strategy_type=strategy_type, limit=limit, offset=offset)
+        return await xdb.list_alerts(db, strategy_type=strategy_type, limit=limit, offset=offset, shadow=shadow)
     finally:
         await db.close()
 

@@ -11,8 +11,13 @@ from app.database import get_db
 from app.xmonitor import clients, push
 from app.xmonitor.database import (
     create_alert,
+    get_alert_throttle_rows,
+    get_latest_historical_post_at,
     list_push_subscriptions,
     list_strategies,
+    list_unsettled_trackings,
+    reconcile_posts_window,
+    settle_tracking_alerts,
     upsert_tracking,
     save_historical_posts,
 )
@@ -23,6 +28,80 @@ logger = logging.getLogger("xmonitor.poller")
 
 POLL_INTERVAL = 150  # 2.5 minutes
 MARKET_POLL_INTERVAL = 300  # 5 minutes
+# 行情缓存超过该秒数视为过期：本轮不给依赖价格的策略传区间
+MARKET_STALE_SECONDS = 600
+# 周期结束后等这么久再取最终条数记输赢（给 xtracker 的计数留收尾时间）
+SETTLE_GRACE_SECONDS = 3600
+SETTLE_CHECK_INTERVAL = 1800
+
+
+def _parse_iso(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def is_market_stale(market: dict | None, now: datetime, max_age_seconds: float = MARKET_STALE_SECONDS) -> bool:
+    """无行情、无 fetched_at 或超过 max_age_seconds 都算过期。"""
+    if not market:
+        return True
+    fetched_at = _parse_iso(market.get("fetched_at"))
+    if fetched_at is None:
+        return True
+    return (now - fetched_at).total_seconds() > max_age_seconds
+
+
+def brackets_for_strategies(market: dict | None, now: datetime, max_age_seconds: float = MARKET_STALE_SECONDS) -> list[dict]:
+    """行情新鲜才返回区间；过期返回空列表，tail_sweep/settlement_no/panic_fade 因此跳过，silent_period 不受影响。"""
+    if is_market_stale(market, now, max_age_seconds):
+        return []
+    return market.get("brackets", []) if market else []
+
+
+def summarize_market_fetch(attempted: int, failed: int, last_error: str | None = None) -> tuple[str, str | None]:
+    """(status, error)：全部失败记 error；部分失败仍 ok 但写明失败数；全成功无错误。"""
+    if attempted == 0 or failed == 0:
+        return "ok", None
+    if failed >= attempted:
+        return "error", f"all {attempted} markets failed" + (f": {last_error}" if last_error else "")
+    return "ok", f"{failed}/{attempted} markets failed" + (f": {last_error}" if last_error else "")
+
+
+def global_last_post_at(per_tracking: dict[str, datetime | None], fallback: datetime | None = None) -> datetime | None:
+    """账号全局最后一条推：各周期最后一条里最新的；都为空用 fallback（库里最新 created_at）。"""
+    candidates = [dt for dt in per_tracking.values() if dt is not None]
+    if candidates:
+        return max(candidates)
+    return fallback
+
+
+def pace_per_day(post_count: int, start_dt: datetime | None, now: datetime) -> float:
+    """本周期到现在的日均条数（至少按 1 小时算），与回测脚本、quant poller 同一口径。
+
+    不能用 xtracker 的 stats.pace：它是「按当前速度推到周期结束的总条数」，不是每天多少条。
+    线上曾把它当日均用，settlement_no 的门槛因此被放大了约一个周期长度的倍数，周度市场几乎从不触发。
+    """
+    if start_dt is None or start_dt > now:
+        return 0.0
+    elapsed_days = max(1 / 24, (now - start_dt).total_seconds() / 86400)
+    return post_count / elapsed_days
+
+
+def check_count_mismatch(api_posts: int, stats_total: object) -> dict[str, int] | None:
+    """接口返回条数与 stats.total 不一致时返回两个数；stats 缺失无法比较时返回 None。
+
+    实测两者口径相同且推文接口无上限（见 clients.xtracker_get_posts），因此严格比较；
+    两次请求之间恰好来了新推会造成一轮的瞬时不一致，下一轮自愈。
+    """
+    if not isinstance(stats_total, (int, float)):
+        return None
+    if int(stats_total) == api_posts:
+        return None
+    return {"api_posts": api_posts, "stats_total": int(stats_total)}
 
 
 class XMonitorPoller:
@@ -41,9 +120,12 @@ class XMonitorPoller:
         self.tracking_posts: dict[str, list[dict]] = {}  # tracking_id -> posts
         self.tracking_post_count: dict[str, int] = {}
         self.tracking_last_post_at: dict[str, datetime | None] = {}
+        self.tracking_count_mismatch: dict[str, dict[str, int]] = {}
         self.market_data: dict[str, dict] = {}  # tracking_id -> market event
         self.last_polled_at: datetime | None = None
         self._refreshing = False
+        self._throttles_seeded = False
+        self._last_settle_check: datetime | None = None
 
     def register_ws(self, ws):
         self._ws_connections.append(ws)
@@ -118,6 +200,7 @@ class XMonitorPoller:
             try:
                 await self._poll_xtracker()
                 await self._run_strategies()
+                await self._settle_ended_trackings()
             except asyncio.CancelledError:
                 break
             except Exception as e:
@@ -162,6 +245,7 @@ class XMonitorPoller:
                         is_active=t.get("isActive", True)
                     )
 
+                    posts: list[dict] | None = None
                     try:
                         posts = await clients.xtracker_get_posts("elonmusk", start_date, end_date)
                         self.tracking_posts[tid] = posts
@@ -179,11 +263,16 @@ class XMonitorPoller:
                     except Exception as e:
                         logger.warning("Failed to fetch posts for tracking %s: %s", tid, e)
 
+                    stats_total = None
                     try:
                         stats = await clients.xtracker_get_tracking(tid)
                         t["_stats"] = stats.get("stats", {})
+                        stats_total = t["_stats"].get("total")
                     except Exception:
                         pass
+
+                    if posts is not None:
+                        await self._reconcile_posts(db, tid, start_date, end_date, posts, stats_total)
             finally:
                 await db.close()
 
@@ -205,25 +294,64 @@ class XMonitorPoller:
                 "error": str(e),
             })
 
+    async def _reconcile_posts(
+        self, db, tid: str, start_date: str, end_date: str, posts: list[dict], stats_total: object,
+    ) -> None:
+        """计数对账 + 缺失标记。仅在本轮返回非空且与 stats.total 一致时才标记缺失，防误标。"""
+        mismatch = check_count_mismatch(len(posts), stats_total)
+        if mismatch:
+            logger.warning(
+                "Post count mismatch for tracking %s: api_posts=%d stats_total=%d",
+                tid, mismatch["api_posts"], mismatch["stats_total"],
+            )
+            self.tracking_count_mismatch[tid] = mismatch
+        else:
+            self.tracking_count_mismatch.pop(tid, None)
+
+        can_mark = bool(posts) and stats_total is not None and mismatch is None
+        try:
+            marked = await reconcile_posts_window(
+                db, start_date, end_date,
+                [str(p["id"]) for p in posts if p.get("id")],
+                mark_missing=can_mark,
+            )
+            if marked:
+                logger.warning("Marked %d posts missing in tracking %s window", marked, tid)
+        except Exception as e:
+            logger.warning("Post reconcile failed for tracking %s: %s", tid, e)
+
     # ── Polymarket Polling ────────────────────────────────
 
     async def _poll_polymarket(self):
         prev_status = self.api_health.polymarket
         try:
+            attempted = 0
+            failed = 0
+            last_error: str | None = None
             for t in self.active_trackings:
                 tid = t.get("id", "")
                 market_link = t.get("marketLink", "")
                 if not market_link:
                     continue
+                attempted += 1
                 try:
                     market = await clients.fetch_market_for_tracking(t)
                     if market:
                         self.market_data[tid] = market
+                    else:
+                        failed += 1
+                        last_error = f"no market for tracking {tid}"
                 except Exception as e:
+                    failed += 1
+                    last_error = str(e)
                     logger.warning("Failed to fetch market for tracking %s: %s", tid, e)
 
+            status, error = summarize_market_fetch(attempted, failed, last_error)
+            if status == "error":
+                raise RuntimeError(error)
+
             self.api_health.polymarket = "ok"
-            self.api_health.polymarket_error = None
+            self.api_health.polymarket_error = error
             self.api_health.polymarket_last_success = datetime.now(timezone.utc).isoformat()
 
             if prev_status == "error":
@@ -239,14 +367,65 @@ class XMonitorPoller:
 
     # ── Strategy Evaluation ───────────────────────────────
 
+    async def _seed_throttles(self, db) -> None:
+        """首次评估前从 xmonitor_alerts 灌回节流表，避免重启后重发。"""
+        rows = await get_alert_throttle_rows(db)
+        n = self.engine.seed_throttles(rows)
+        self._throttles_seeded = True
+        logger.info("Seeded %d throttle keys from alert history", n)
+
+    async def _settle_ended_trackings(self, now: datetime | None = None) -> int:
+        """周期结束满 1 小时后，取 xtracker 的最终条数给该周期的信号记输赢。
+
+        最终条数用 stats.total（市场结算用的同一个计数）；取不到就留到下一轮，不用本地条数顶替。"""
+        now = now or datetime.now(timezone.utc)
+        if self._last_settle_check and (now - self._last_settle_check).total_seconds() < SETTLE_CHECK_INTERVAL:
+            return 0
+        self._last_settle_check = now
+        settled = 0
+        db = await get_db()
+        try:
+            for row in await list_unsettled_trackings(db):
+                end_dt = _parse_iso(row["end_date"])
+                if end_dt is None or (now - end_dt).total_seconds() < SETTLE_GRACE_SECONDS:
+                    continue
+                try:
+                    tracking = await clients.xtracker_get_tracking(row["tracking_id"])
+                    total = (tracking.get("stats") or {}).get("total")
+                except Exception as e:
+                    logger.warning("Settle: failed to fetch tracking %s: %s", row["tracking_id"], e)
+                    continue
+                if not isinstance(total, int):
+                    continue
+                n = await settle_tracking_alerts(db, row["tracking_id"], total)
+                settled += n
+                logger.info("Settled %d signals for tracking %s (final count %d)", n, row["tracking_id"], total)
+        finally:
+            await db.close()
+        return settled
+
     async def _run_strategies(self):
         if not self.active_trackings:
             return
 
         db = await get_db()
         try:
+            if not self._throttles_seeded:
+                try:
+                    await self._seed_throttles(db)
+                except Exception as e:
+                    # 灌回失败宁可本轮不评估，也不重发
+                    logger.exception("Throttle seeding failed, skipping evaluation: %s", e)
+                    return
+
             strategies = await list_strategies(db)
             subs = await list_push_subscriptions(db)
+
+            now = datetime.now(timezone.utc)
+            fallback = None
+            if all(v is None for v in self.tracking_last_post_at.values()):
+                fallback = await get_latest_historical_post_at(db)
+            account_last_post_at = global_last_post_at(self.tracking_last_post_at, fallback)
 
             for tracking in self.active_trackings:
                 tid = tracking.get("id", "")
@@ -258,14 +437,18 @@ class XMonitorPoller:
                     remaining = 0
 
                 post_count = self.tracking_post_count.get(tid, 0)
-                last_post_at = self.tracking_last_post_at.get(tid)
+                # 沉默按账号全局算；尚未开始计数的周期不评估沉默
+                start_dt = _parse_iso(tracking.get("startDate"))
+                started = start_dt is None or start_dt <= now
+                last_post_at = account_last_post_at if started else None
 
-                brackets = []
                 market = self.market_data.get(tid)
-                market_url = ""
-                if market:
-                    brackets = market.get("brackets", [])
-                    market_url = market.get("polymarket_url", "")
+                market_url = market.get("polymarket_url", "") if market else ""
+                # 周期还没开始：计数恒为 0、节奏为 0，依赖价格的策略一律不评估
+                brackets = brackets_for_strategies(market, now) if started else []
+                if started and market and not brackets and is_market_stale(market, now):
+                    logger.warning("Market data stale for tracking %s (fetched_at=%s), skipping price strategies",
+                                   tid, market.get("fetched_at"))
 
                 candidates = self.engine.evaluate(
                     strategies=strategies,
@@ -275,10 +458,14 @@ class XMonitorPoller:
                     remaining_seconds=remaining,
                     brackets=brackets,
                     market_url=market_url,
-                    pace=float(tracking.get("_stats", {}).get("pace") or 0),
+                    pace=pace_per_day(post_count, start_dt, now),
+                    now=now,
                 )
 
                 for c in candidates:
+                    strat = next((s for s in strategies if s["id"] == c.strategy_instance_id), {})
+                    # 影子策略：照常落库记战绩，不推送、不进提醒流
+                    is_shadow = strat.get("stage") == "shadow"
                     alert = await create_alert(
                         db,
                         strategy_instance_id=c.strategy_instance_id,
@@ -288,11 +475,15 @@ class XMonitorPoller:
                         trigger_data=c.trigger_data,
                         bracket=c.bracket,
                         polymarket_url=c.polymarket_url,
-                        push_sent=bool(subs),
+                        push_sent=bool(subs) and not is_shadow,
+                        shadow=is_shadow,
+                        side=c.side,
+                        entry_price=c.entry_price,
                     )
+                    if is_shadow:
+                        continue
 
                     if subs:
-                        strat = next((s for s in strategies if s["id"] == c.strategy_instance_id), {})
                         await push.send_push_notification(
                             subs,
                             alert_id=alert["id"],
@@ -363,6 +554,9 @@ class XMonitorPoller:
                 "market_link": t.get("marketLink"),
                 "is_active": t.get("isActive", True),
                 "total_posts": self.tracking_post_count.get(tid, stats.get("total", 0)),
+                "stats_total": stats.get("total"),
+                # 接口返回条数与 stats.total 不一致时给出两个数，一致为 None
+                "count_mismatch": self.tracking_count_mismatch.get(tid),
                 "pace": stats.get("pace", 0),
                 "daily_average": stats.get("dailyAverage", 0),
             })

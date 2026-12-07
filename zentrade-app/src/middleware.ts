@@ -40,11 +40,19 @@ export async function middleware(request: NextRequest) {
 
   const key = getSecretKey();
   if (!key) {
+    if (pathname.startsWith('/api/')) {
+      return NextResponse.json({ detail: 'Not authenticated' }, { status: 401 });
+    }
     return NextResponse.redirect(new URL('/login', request.url));
   }
 
   if (await isAuthenticated(request, key)) {
     return NextResponse.next();
+  }
+
+  // API 请求返回 401 而不是跳登录页，否则 fetch 会把登录页 HTML 当成接口响应
+  if (pathname.startsWith('/api/')) {
+    return NextResponse.json({ detail: 'Not authenticated' }, { status: 401 });
   }
 
   const res = NextResponse.redirect(new URL('/login', request.url));

@@ -1,3 +1,13 @@
+---
+title: X Monitor 模块原始设计方案
+type: archive
+status: shipped
+folded_into: zentrade-app/src/components/modules/x-monitor
+updated: 2026-03-23
+owner: leiger
+read_when: 追溯 X Monitor 最初的数据源架构、后端设计与策略模板为什么这样定时；不代表当前实现
+---
+
 # Musk Tweet Monitor - X Monitor 模块设计方案
 
 > 为 zenTrade 新增 "X Monitor" 模块，通过轮询 XTracker API（Polymarket 官方结算源）监控 Elon Musk 发推动态，结合 Polymarket Gamma API 获取市场价格，根据模板化策略实例触发浏览器推送通知，辅助用户在 Polymarket 推文计数市场上做出决策。策略告警时间轴是 V1 核心交互，API 异常作为独立机会信号。

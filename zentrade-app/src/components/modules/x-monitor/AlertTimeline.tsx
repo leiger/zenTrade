@@ -283,7 +283,6 @@ function TriggerDataDisplay({ data, strategyType }: { data: Record<string, unkno
             </Badge>
             <span className="text-muted-foreground">need {String(mb.gap)} more</span>
             <span className="text-muted-foreground">Yes @ <span className="font-medium text-foreground">{String(mb.yes_price)}%</span></span>
-            <span className="text-rose-500 font-medium ml-auto">→ buy No</span>
           </div>
         ))}
       </div>

@@ -7,6 +7,8 @@ from pydantic import BaseModel, Field, field_validator
 
 
 StrategyType = Literal["silent_period", "tail_sweep", "settlement_no", "panic_fade"]
+# live 推送；shadow 只记战绩不推送；retired 不评估
+StrategyStage = Literal["live", "shadow", "retired"]
 
 
 # ── Strategy Instance ────────────────────────────────────
@@ -16,12 +18,15 @@ class StrategyInstanceCreate(BaseModel):
     name: str
     enabled: bool = True
     params: dict[str, Any] = Field(default_factory=dict)
+    # 新建的实例先从影子开始，攒够战绩再手动转在用
+    stage: StrategyStage = "shadow"
 
 
 class StrategyInstanceUpdate(BaseModel):
     name: str | None = None
     enabled: bool | None = None
     params: dict[str, Any] | None = None
+    stage: StrategyStage | None = None
 
 
 class StrategyInstance(BaseModel):
@@ -32,6 +37,23 @@ class StrategyInstance(BaseModel):
     params: dict[str, Any]
     created_at: str
     updated_at: str
+    stage: StrategyStage = "live"
+
+
+class StrategyTrackRecord(BaseModel):
+    """一个策略实例的信号战绩；同一 (周期, 区间) 只算最早的一笔。"""
+    strategy_instance_id: str
+    signals: int
+    pending: int
+    settled: int
+    wins: int
+    win_rate: float | None = None
+    win_rate_lower: float | None = None      # Wilson 95% 下限
+    breakeven_win_rate: float | None = None  # 平均入场价 / 100
+    avg_entry_price: float | None = None
+    avg_return: float | None = None
+    periods: int
+    loss_periods: int
 
 
 # ── Alert ─────────────────────────────────────────────────
@@ -55,6 +77,12 @@ class MonitorAlert(BaseModel):
     created_at: str
     feedback_at: str | None = None
     push_sent: bool = False
+    shadow: bool = False
+    side: str | None = None
+    entry_price: float | None = None
+    outcome: str | None = None
+    final_count: int | None = None
+    settled_at: str | None = None
 
 
 # ── Notes ─────────────────────────────────────────────────
@@ -196,6 +224,9 @@ class TrackingPeriod(BaseModel):
     total_posts: int = 0
     pace: int = 0
     daily_average: float = 0.0
+    stats_total: int | None = None
+    # 推文接口返回条数 ≠ stats.total 时为 {"api_posts", "stats_total"}
+    count_mismatch: dict[str, int] | None = None
 
 
 class MonitorStatus(BaseModel):
@@ -226,6 +257,7 @@ class MarketEvent(BaseModel):
     start_date: str | None = None
     end_date: str | None = None
     polymarket_url: str = ""
+    fetched_at: str | None = None  # UTC ISO，行情新鲜度判断用
     brackets: list[MarketBracket] = []
 
 

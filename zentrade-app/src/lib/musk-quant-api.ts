@@ -5,7 +5,7 @@ import {
   type QuantConstants,
   type SessionDef,
 } from '@/lib/musk-quant-engine';
-import { normalizeBrowserApiBase } from '@/lib/xmonitor-api';
+import { API_BASE } from '@/lib/api-base';
 
 /**
  * Musk Quant 数据获取层。
@@ -101,9 +101,7 @@ export async function fetchQuantEvents(): Promise<QuantEvent[]> {
 }
 
 /** FastAPI 后端基址（constants 等仅由后端提供的端点用它；/api/quant/* 代理在 dev 下走 Next handler） */
-const BACKEND_BASE = normalizeBrowserApiBase(
-  process.env.NEXT_PUBLIC_API_URL || 'http://127.0.0.1:8000/api',
-);
+const BACKEND_BASE = API_BASE;
 
 interface ConstantsResponseRaw {
   source: 'default' | 'live';

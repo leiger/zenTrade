@@ -23,7 +23,11 @@ CREATE TABLE IF NOT EXISTS quant_price_snapshots (
     best_bid    REAL,
     best_ask    REAL,
     last_trade  REAL,
-    volume      REAL
+    volume      REAL,
+    bid_size    REAL,
+    ask_size    REAL,
+    bid_depth   REAL,
+    ask_depth   REAL
 );
 
 CREATE INDEX IF NOT EXISTS idx_quant_snap_slug_ts ON quant_price_snapshots(event_slug, ts);
@@ -57,14 +61,32 @@ CREATE TABLE IF NOT EXISTS quant_morphology_log (
 """
 
 
+# 与 scripts/backtest-strategies.py 的 SNAPSHOT_GAP_MINUTES 同一口径
+SNAPSHOT_GAP_MINUTES = 15
+
+# 挂单量列（F4），老库按需补列
+SNAPSHOT_SIZE_COLUMNS = ("bid_size", "ask_size", "bid_depth", "ask_depth")
+
+
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+async def _migrate_snapshot_size_columns(db: aiosqlite.Connection) -> None:
+    rows = await fetchall(db, "PRAGMA table_info(quant_price_snapshots)")
+    if not rows:
+        return
+    col_names = {str(r["name"]) for r in rows}
+    for col in SNAPSHOT_SIZE_COLUMNS:
+        if col not in col_names:
+            await db.execute(f"ALTER TABLE quant_price_snapshots ADD COLUMN {col} REAL")
 
 
 async def init_quant_db():
     db = await get_db()
     try:
         await db.executescript(QUANT_SCHEMA)
+        await _migrate_snapshot_size_columns(db)
         await db.commit()
     finally:
         await db.close()
@@ -81,8 +103,9 @@ async def save_price_snapshot(
     for b in buckets:
         await db.execute(
             """INSERT INTO quant_price_snapshots
-            (ts, event_slug, market_id, label, lower_bound, upper_bound, best_bid, best_ask, last_trade, volume)
-            VALUES (?,?,?,?,?,?,?,?,?,?)""",
+            (ts, event_slug, market_id, label, lower_bound, upper_bound, best_bid, best_ask, last_trade, volume,
+             bid_size, ask_size, bid_depth, ask_depth)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 ts,
                 event_slug,
@@ -94,6 +117,10 @@ async def save_price_snapshot(
                 b.get("best_ask"),
                 b.get("last_trade"),
                 b.get("volume"),
+                b.get("bid_size"),
+                b.get("ask_size"),
+                b.get("bid_depth"),
+                b.get("ask_depth"),
             ),
         )
     await db.commit()
@@ -116,7 +143,8 @@ async def get_price_snapshots(
         where.append("ts < ?")
         params.append(until)
     sql = f"""
-        SELECT ts, market_id, label, lower_bound, upper_bound, best_bid, best_ask, last_trade, volume
+        SELECT ts, market_id, label, lower_bound, upper_bound, best_bid, best_ask, last_trade, volume,
+               bid_size, ask_size, bid_depth, ask_depth
         FROM quant_price_snapshots
         WHERE {' AND '.join(where)}
         ORDER BY ts ASC
@@ -135,6 +163,10 @@ async def get_price_snapshots(
             "bestAsk": r["best_ask"],
             "lastTrade": r["last_trade"],
             "volume": r["volume"],
+            "bidSize": r["bid_size"],
+            "askSize": r["ask_size"],
+            "bidDepth": r["bid_depth"],
+            "askDepth": r["ask_depth"],
         }
         for r in rows
     ]
@@ -155,6 +187,41 @@ async def list_snapshot_slugs(db: aiosqlite.Connection) -> list[dict]:
         }
         for r in rows
     ]
+
+
+def snapshot_continuity(
+    ts_list: list[str], now: datetime, gap_minutes: int = SNAPSHOT_GAP_MINUTES,
+) -> dict:
+    """单个市场的快照时间戳 → 连续性统计（秒级去重，超过 gap_minutes 算一次断档）。"""
+    secs = sorted({int(datetime.fromisoformat(t.replace("Z", "+00:00")).timestamp()) for t in ts_list})
+    if not secs:
+        return {"snapshots": 0, "firstTs": None, "lastTs": None, "gaps": 0,
+                "maxGapSeconds": 0, "secondsSinceLast": None}
+    deltas = [b - a for a, b in zip(secs, secs[1:])]
+    first = datetime.fromtimestamp(secs[0], tz=timezone.utc).isoformat()
+    last = datetime.fromtimestamp(secs[-1], tz=timezone.utc).isoformat()
+    return {
+        "snapshots": len(secs),
+        "firstTs": first,
+        "lastTs": last,
+        "gaps": sum(1 for d in deltas if d > gap_minutes * 60),
+        "maxGapSeconds": max(deltas) if deltas else 0,
+        "secondsSinceLast": round(now.timestamp() - secs[-1]),
+    }
+
+
+async def get_snapshot_health(db: aiosqlite.Connection, now: datetime | None = None) -> list[dict]:
+    """每个市场的快照连续性（/api/quant/snapshots/health）。"""
+    now = now or datetime.now(timezone.utc)
+    rows = await fetchall(
+        db, "SELECT DISTINCT event_slug, ts FROM quant_price_snapshots ORDER BY event_slug, ts",
+    )
+    by_slug: dict[str, list[str]] = {}
+    for r in rows:
+        by_slug.setdefault(r["event_slug"], []).append(r["ts"])
+    out = [{"slug": slug, **snapshot_continuity(tss, now)} for slug, tss in by_slug.items()]
+    out.sort(key=lambda m: m["lastTs"] or "", reverse=True)
+    return out
 
 
 # ── Hourly Tweet Counts（源：xmonitor_historical_posts）───

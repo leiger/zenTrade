@@ -1,5 +1,8 @@
 export type StrategyType = 'silent_period' | 'tail_sweep' | 'settlement_no' | 'panic_fade';
 
+/** live 推送提醒；shadow 只记战绩不推送；retired 不评估。规则见 docs/reference/strategy-registry.md */
+export type StrategyStage = 'live' | 'shadow' | 'retired';
+
 export interface StrategyInstance {
   id: string;
   strategyType: StrategyType;
@@ -8,6 +11,25 @@ export interface StrategyInstance {
   params: Record<string, number | string | boolean>;
   createdAt: string;
   updatedAt: string;
+  stage: StrategyStage;
+}
+
+/** 一个策略实例的信号战绩；同一（周期, 区间）只算最早的一笔 */
+export interface StrategyTrackRecord {
+  strategyInstanceId: string;
+  signals: number;
+  pending: number;
+  settled: number;
+  wins: number;
+  winRate: number | null;
+  /** 胜率的 Wilson 95% 下限 */
+  winRateLower: number | null;
+  /** 打平胜率 = 平均入场价 / 100 */
+  breakevenWinRate: number | null;
+  avgEntryPrice: number | null;
+  avgReturn: number | null;
+  periods: number;
+  lossPeriods: number;
 }
 
 export interface MonitorAlert {
@@ -24,6 +46,10 @@ export interface MonitorAlert {
   createdAt: string;
   feedbackAt: string | null;
   pushSent: boolean;
+  shadow: boolean;
+  side: 'yes' | 'no' | null;
+  entryPrice: number | null;
+  outcome: 'win' | 'loss' | null;
 }
 
 export interface ApiHealthStatus {
