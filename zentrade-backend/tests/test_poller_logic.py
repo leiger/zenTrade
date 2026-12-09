@@ -101,3 +101,25 @@ def test_count_contradicted_by_market():
     # 周期早期预计还有很多条，市场中心远高于计数是正常的
     assert not count_contradicted_by_market(50, [b(200, 5), b(220, 30)], 250)
     assert not count_contradicted_by_market(63, [], 16.6)
+
+
+def test_expected_remaining_posts_uses_account_baseline():
+    from app.xmonitor.poller import count_contradicted_by_market, expected_remaining_posts
+
+    now = datetime(2026, 12, 8, 17, 10, tzinfo=timezone.utc)
+    start, end = now - timedelta(minutes=10), now + timedelta(days=7)
+    # 2026-12-08 实例：周期刚开始计数 0，市场 ≥1¢ 的最低区间是 180
+    brackets = [{"lower_bound": 160, "yes_price": 0.7}, {"lower_bound": 180, "yes_price": 1.2}]
+    # 没有基线时预计剩余 0 条，门槛塌到 20 → 误报
+    assert expected_remaining_posts(0, start, end, now) == 0.0
+    assert count_contradicted_by_market(0, brackets, expected_remaining_posts(0, start, end, now))
+    # 有近 7 天日均作基线就不再误报
+    expected = expected_remaining_posts(0, start, end, now, baseline_per_day=50)
+    assert expected == 350.0
+    assert not count_contradicted_by_market(0, brackets, expected)
+    # 本周期节奏比基线快时用本周期的
+    assert expected_remaining_posts(300, now - timedelta(days=3), now + timedelta(days=1), now, 50) == 100.0
+    # 周期后段剩余时间短，真落后照样能发现（2026-12-07 实例）
+    late = expected_remaining_posts(63, now - timedelta(days=1, hours=14), now + timedelta(hours=9.7), now, 50)
+    stale = [{"lower_bound": 90, "yes_price": 0.05}, {"lower_bound": 115, "yes_price": 61}]
+    assert count_contradicted_by_market(63, stale, late)

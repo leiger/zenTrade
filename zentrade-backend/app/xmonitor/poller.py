@@ -13,6 +13,7 @@ from app.xmonitor.database import (
     create_alert,
     get_alert_throttle_rows,
     get_latest_historical_post_at,
+    get_recent_daily_post_rate,
     list_push_subscriptions,
     list_strategies,
     list_unsettled_trackings,
@@ -105,6 +106,18 @@ def pace_per_day(post_count: int, start_dt: datetime | None, now: datetime) -> f
         return 0.0
     elapsed_days = max(1 / 24, (now - start_dt).total_seconds() / 86400)
     return post_count / elapsed_days
+
+
+def expected_remaining_posts(
+    post_count: int, start_dt: datetime | None, end_dt: datetime, now: datetime, baseline_per_day: float = 0.0,
+) -> float:
+    """按节奏预计本周期还会发多少条，节奏取「本周期日均」与「账号近 7 天日均」中较大的。
+
+    只用本周期日均时，周期刚开始（计数 0、节奏 0）预计剩余条数是 0，守卫的门槛塌到 20 条，
+    而周度市场开盘时低区间本来就不到 1¢，于是在第一条推之前每轮都误报（2026-12-08 17:00–17:33 UTC）。
+    """
+    pace = max(pace_per_day(post_count, start_dt, now), baseline_per_day)
+    return pace * max(0.0, (end_dt - now).total_seconds()) / 86400
 
 
 def check_count_mismatch(api_posts: int, stats_total: object) -> dict[str, int] | None:
@@ -444,6 +457,7 @@ class XMonitorPoller:
             account_last_post_at = global_last_post_at(self.tracking_last_post_at, fallback)
 
             # 任一周期的计数被市场否定，说明 xtracker 整体落后，本轮全部不评估
+            baseline = await get_recent_daily_post_rate(db, now)
             for tracking in self.active_trackings:
                 tid = tracking.get("id", "")
                 start_dt = _parse_iso(tracking.get("startDate"))
@@ -451,7 +465,7 @@ class XMonitorPoller:
                 if start_dt is None or start_dt > now or end_dt is None or end_dt <= now:
                     continue
                 count = self.tracking_post_count.get(tid, 0)
-                expected = pace_per_day(count, start_dt, now) * (end_dt - now).total_seconds() / 86400
+                expected = expected_remaining_posts(count, start_dt, end_dt, now, baseline)
                 if count_contradicted_by_market(count, brackets_for_strategies(self.market_data.get(tid), now), expected):
                     logger.warning("xtracker count %d for tracking %s is behind the market, skipping strategies", count, tid)
                     return

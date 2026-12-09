@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import aiosqlite
 
@@ -674,6 +674,14 @@ async def get_latest_historical_post_at(db: aiosqlite.Connection) -> datetime | 
         return None
     dt = datetime.fromisoformat(str(latest).replace("Z", "+00:00"))
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+async def get_recent_daily_post_rate(db: aiosqlite.Connection, now: datetime, days: int = 7) -> float:
+    """账号最近 days 天的日均发推数（计数落后守卫的节奏基线）。库里没有数据时返回 0。"""
+    since = (now - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    rows = await fetchall(
+        db, "SELECT COUNT(*) AS n FROM xmonitor_historical_posts WHERE created_at >= ?", (since,))
+    return (rows[0]["n"] if rows else 0) / days
 
 
 async def reconcile_posts_window(

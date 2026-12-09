@@ -8,6 +8,7 @@ from app.xmonitor.database import (
     create_alert,
     get_alert_throttle_rows,
     get_latest_historical_post_at,
+    get_recent_daily_post_rate,
     init_xmonitor_db,
     reconcile_posts_window,
     save_historical_posts,
@@ -322,3 +323,24 @@ def test_strategy_type_check_dropped_without_losing_alerts(tmp_db):
         assert con.execute("PRAGMA foreign_key_check").fetchall() == []
     finally:
         con.close()
+
+
+def test_recent_daily_post_rate(tmp_db):
+    run(init_xmonitor_db())
+    now = datetime(2026, 12, 8, 17, 0, tzinfo=timezone.utc)
+
+    async def _go():
+        db = await get_db()
+        try:
+            empty = await get_recent_daily_post_rate(db, now)
+            # 窗口内 14 条，窗口外 1 条
+            posts = [_post(f"p{i}", f"2026-12-0{2 + i % 6}T10:{i:02d}:00.000Z") for i in range(14)]
+            posts.append(_post("old", "2026-11-30T10:00:00.000Z"))
+            await save_historical_posts(db, posts)
+            return empty, await get_recent_daily_post_rate(db, now)
+        finally:
+            await db.close()
+
+    empty, rate = run(_go())
+    assert empty == 0.0
+    assert rate == 2.0
